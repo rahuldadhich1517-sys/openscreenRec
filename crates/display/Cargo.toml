@@ -1,0 +1,9 @@
+[package]
+name = "screenrec-display"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+screenrec-core = { path = "../core" }
+windows-sys = { workspace = true }
+thiserror = { workspace = true }

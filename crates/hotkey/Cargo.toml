@@ -1,0 +1,10 @@
+[package]
+name = "screenrec-hotkey"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+screenrec-core = { path = "../core" }
+windows-sys = { workspace = true }
+crossbeam-channel = { workspace = true }
+thiserror = { workspace = true }

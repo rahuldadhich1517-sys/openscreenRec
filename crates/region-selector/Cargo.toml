@@ -1,0 +1,11 @@
+[package]
+name = "screenrec-region-selector"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+screenrec-core = { path = "../core" }
+screenrec-display = { path = "../display" }
+windows-sys = { workspace = true }
+thiserror = { workspace = true }
+crossbeam-channel = { workspace = true }

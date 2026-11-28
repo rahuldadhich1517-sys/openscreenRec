@@ -151,6 +151,17 @@ vite.config.ts.timestamp-*
 # Turbo Repo (https://turborepo.dev/)
 .turbo
 
+# Rust build output
+/target/
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Editor settings
+.idea/
+.vscode/
+
 # Nx (https://nx.dev/)
 .nx/cache
 .nx/workspace-data

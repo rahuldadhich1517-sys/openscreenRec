@@ -1,0 +1,13 @@
+[package]
+name = "screenrec-audio"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+screenrec-core = { path = "../core" }
+windows = { workspace = true }
+windows-core = { workspace = true }
+crossbeam-channel = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

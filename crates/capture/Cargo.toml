@@ -1,0 +1,13 @@
+[package]
+name = "screenrec-capture"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+screenrec-core = { path = "../core" }
+screenrec-display = { path = "../display" }
+windows = { workspace = true }
+windows-sys = { workspace = true }
+thiserror = { workspace = true }
+crossbeam-channel = { workspace = true }
+serde = { workspace = true }
