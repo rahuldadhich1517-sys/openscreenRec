@@ -382,9 +382,9 @@ impl Mp4VideoEncoder {
         }
 
         // Create Sink Writer from URL
-        let path_str = output_path.as_ref().to_str()
+        let path_str = crate::mf::path_to_mf_url_string(output_path.as_ref())
             .ok_or_else(|| AppError::Encoder("Invalid UTF-8 path".to_string()))?;
-        let hstring_path = HSTRING::from(path_str);
+        let hstring_path = HSTRING::from(path_str.as_str());
 
         let sink_writer: IMFSinkWriter = unsafe {
             MFCreateSinkWriterFromURL(PCWSTR(hstring_path.as_ptr()), None, Some(&attributes))
@@ -818,33 +818,37 @@ impl Mp4VideoEncoder {
                     let sink_writer = &self.sink_writer;
                     let audio_sample_count = &mut self.audio_sample_count;
 
-                    let _ = accum.finalize(|pcm_bytes, pts_100ns, duration_100ns| {
-                        unsafe {
-                            if let Ok(buffer) = MFCreateMemoryBuffer(pcm_bytes.len() as u32) {
-                                    let mut p_data: *mut u8 = std::ptr::null_mut();
-                                    let mut max_len = 0u32;
-                                    let mut cur_len = 0u32;
-                                    if buffer.Lock(&mut p_data, Some(&mut max_len), Some(&mut cur_len)).is_ok() {
-                                        std::ptr::copy_nonoverlapping(pcm_bytes.as_ptr(), p_data, pcm_bytes.len());
-                                        let _ = buffer.Unlock();
-                                        let _ = buffer.SetCurrentLength(pcm_bytes.len() as u32);
-
-                                        if let Ok(sample) = MFCreateSample() {
-                                            let _ = sample.AddBuffer(&buffer);
-                                            let _ = sample.SetSampleTime(pts_100ns);
-                                            let _ = sample.SetSampleDuration(duration_100ns);
-                                            let _ = sink_writer.WriteSample(a_stream_idx, &sample);
-                                            *audio_sample_count += 1;
-                                        }
-                                    }
-                            }
-                        }
+                    let flush_res = accum.finalize(|pcm_bytes, pts_100ns, duration_100ns| {
+                        write_pcm_block_to_sink_writer(
+                            sink_writer,
+                            a_stream_idx,
+                            pcm_bytes,
+                            pts_100ns,
+                            duration_100ns,
+                        )?;
+                        *audio_sample_count += 1;
                         Ok(())
                     });
 
                     self.audio_valid_pcm_frames = accum.valid_pcm_frames();
                     self.audio_padded_frames = accum.padded_frames();
                     self.audio_accumulator = Some(accum);
+                    flush_res?;
+                }
+
+                // Signal end-of-segment on the audio stream so Media Foundation's AAC MFT
+                // drains even a lone 1024-frame access unit reliably before Finalize().
+                if self.audio_sample_count > 0 {
+                    unsafe {
+                        self.sink_writer
+                            .NotifyEndOfSegment(a_stream_idx)
+                            .map_err(|e| {
+                                AppError::Encoder(format!(
+                                    "SinkWriter NotifyEndOfSegment (audio) failed: {:?}",
+                                    e
+                                ))
+                            })?;
+                    }
                 }
             }
 
@@ -906,6 +910,10 @@ impl Mp4VideoEncoder {
         } else {
             self.audio_padded_frames
         }
+    }
+
+    pub fn audio_total_packetized_frames(&self) -> u64 {
+        self.audio_sample_count.saturating_mul(1024)
     }
 }
 
@@ -1193,5 +1201,178 @@ mod tests {
         drop(encoder);
         let _ = std::fs::remove_file(scale_file);
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    fn create_test_d3d11_device_and_texture(
+        width: u32,
+        height: u32,
+    ) -> (ID3D11Device, ID3D11Texture2D) {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        unsafe {
+            let mut device = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            device.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+            (device, tex.unwrap())
+        }
+    }
+
+    #[test]
+    fn test_live_recording_finalization_pause_resume_short_partial_and_repeat_abort() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "openscreenrec_live_finalize_reg_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let (device, tex) = create_test_d3d11_device_and_texture(320, 240);
+        let v_cfg = VideoEncoderConfig {
+            width: 320,
+            height: 240,
+            in_width: None,
+            in_height: None,
+            fps: 30,
+            bitrate: 1_000_000,
+            hardware_transforms: false,
+        };
+
+        // 1. Live A/V recording finalization + final partial AAC block + repeated finalize()
+        let live_mp4 = temp_dir.join("live_av_partial.mp4");
+        {
+            let mut enc = Mp4VideoEncoder::create_with_audio(
+                &live_mp4,
+                v_cfg,
+                Some(AudioEncoderConfig::default()),
+                Some(&device),
+            )
+            .unwrap();
+            for i in 0..15i64 {
+                enc.write_texture_frame(&tex, i * 333_333, i == 0).unwrap();
+            }
+            // 2000 stereo frames = 1 full 1024-frame block + 976 partial -> padded to 2048
+            let pcm_f32: Vec<f32> = (0..2000)
+                .flat_map(|i| {
+                    let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0)).sin() * 0.4;
+                    [s, s]
+                })
+                .collect();
+            enc.write_audio_samples(&pcm_f32).unwrap();
+            assert_eq!(enc.finalize().unwrap(), 15);
+            // Repeated finalize() must be idempotent
+            assert_eq!(enc.finalize().unwrap(), 15);
+            assert_eq!(enc.audio_sample_count(), 2);
+            assert_eq!(enc.audio_valid_pcm_frames(), 2000);
+            assert_eq!(enc.audio_padded_frames(), 48);
+        }
+        let audit_live = crate::trimmer::audit_trimmed_mp4_via_mf(&live_mp4).unwrap();
+        assert_eq!(audit_live.video_frame_count, 15);
+        assert_eq!(audit_live.audio_packet_count, 2);
+        assert_eq!(audit_live.audio_decoded_pcm_frames, 2048);
+
+        // 2. Pause/resume discontinuity followed by finalization
+        let pause_mp4 = temp_dir.join("live_pause_resume.mp4");
+        {
+            let mut enc = Mp4VideoEncoder::create_with_audio(
+                &pause_mp4,
+                v_cfg,
+                Some(AudioEncoderConfig::default()),
+                Some(&device),
+            )
+            .unwrap();
+            for i in 0..10i64 {
+                enc.write_texture_frame(&tex, i * 333_333, i == 0).unwrap();
+            }
+            // Simulate pause gap (skip 0.5s on timeline, mark resume discontinuity)
+            for i in 0..10i64 {
+                enc.write_texture_frame(&tex, 8_333_330 + i * 333_333, i == 0)
+                    .unwrap();
+            }
+            let pcm_f32 = vec![0.1f32; 3072 * 2];
+            enc.write_audio_samples(&pcm_f32).unwrap();
+            assert_eq!(enc.finalize().unwrap(), 20);
+        }
+        let audit_pause = crate::trimmer::audit_trimmed_mp4_via_mf(&pause_mp4).unwrap();
+        assert_eq!(audit_pause.video_frame_count, 20);
+        assert!(audit_pause.video_monotonic);
+        assert_eq!(audit_pause.audio_packet_count, 3);
+        assert_eq!(audit_pause.audio_decoded_pcm_frames, 3072);
+
+        // 3. Short live recording (< 1024 audio samples -> lone partial AAC block)
+        let short_mp4 = temp_dir.join("live_short_single_aac.mp4");
+        {
+            let mut enc = Mp4VideoEncoder::create_with_audio(
+                &short_mp4,
+                v_cfg,
+                Some(AudioEncoderConfig::default()),
+                Some(&device),
+            )
+            .unwrap();
+            for i in 0..5i64 {
+                enc.write_texture_frame(&tex, i * 333_333, i == 0).unwrap();
+            }
+            let pcm_f32: Vec<f32> = (0..500)
+                .flat_map(|i| {
+                    let s = (2.0 * std::f32::consts::PI * 880.0 * (i as f32 / 48_000.0)).sin() * 0.4;
+                    [s, s]
+                })
+                .collect();
+            enc.write_audio_samples(&pcm_f32).unwrap();
+            assert_eq!(enc.finalize().unwrap(), 5);
+            assert_eq!(enc.audio_sample_count(), 1);
+            assert_eq!(enc.audio_valid_pcm_frames(), 500);
+            assert_eq!(enc.audio_padded_frames(), 524);
+        }
+        let audit_short = crate::trimmer::audit_trimmed_mp4_via_mf(&short_mp4).unwrap();
+        assert_eq!(audit_short.video_frame_count, 5);
+        assert_eq!(audit_short.audio_packet_count, 1);
+        assert_eq!(audit_short.audio_decoded_pcm_frames, 1024);
+
+        // 4. Abort prevents Drop from finalizing
+        let abort_mp4 = temp_dir.join("live_aborted.mp4");
+        {
+            let mut enc = Mp4VideoEncoder::create(&abort_mp4, v_cfg, Some(&device)).unwrap();
+            enc.write_texture_frame(&tex, 0, true).unwrap();
+            enc.abort();
+            // Subsequent finalize() is a no-op since is_finalized was set by abort()
+            assert_eq!(enc.finalize().unwrap(), 1);
+        }
+        assert!(crate::trimmer::audit_trimmed_mp4_via_mf(&abort_mp4).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

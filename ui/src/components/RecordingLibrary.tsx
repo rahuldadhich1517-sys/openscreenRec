@@ -3,6 +3,7 @@ import {
   Play,
   Folder,
   Edit2,
+  Scissors,
   Trash2,
   RefreshCw,
   Search,
@@ -16,12 +17,33 @@ import {
   Camera,
   Copy,
   Check,
+  CheckCircle2,
   ExternalLink,
 } from 'lucide-react';
-import { RecordingItem, ScreenshotItem } from '../types';
+import {
+  EncoderMode,
+  ExportJobStatus,
+  RecordingItem,
+  RecordingState,
+  ScreenshotItem,
+} from '../types';
+import { VideoEditorModal } from './VideoEditorModal';
+import { subscribeAuthenticatedSse } from '../utils/sseClient';
+import {
+  getSessionAuthToken,
+  isEditableMp4Recording,
+  isSourceLockedByJob,
+  mapTrimHttpError,
+} from '../utils/trimEditor';
 
 interface RecordingLibraryProps {
   outputDirectory: string;
+  encoderMode?: EncoderMode;
+  recordingState?: RecordingState;
+  initialTab?: 'recordings' | 'screenshots';
+  initialRecordings?: RecordingItem[];
+  initialScreenshots?: ScreenshotItem[];
+  initialExportJob?: ExportJobStatus | null;
   onClose?: () => void;
   onOpenSettings?: () => void;
 }
@@ -30,13 +52,21 @@ type SortOption = 'newest' | 'oldest' | 'duration-desc' | 'duration-asc' | 'size
 
 export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
   outputDirectory,
+  encoderMode = 'auto',
+  recordingState = 'Idle',
+  initialTab = 'recordings',
+  initialRecordings = [],
+  initialScreenshots = [],
+  initialExportJob = null,
   onClose,
   onOpenSettings,
 }) => {
-  const [libraryTab, setLibraryTab] = useState<'recordings' | 'screenshots'>('recordings');
-  const [recordings, setRecordings] = useState<RecordingItem[]>([]);
-  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [libraryTab, setLibraryTab] = useState<'recordings' | 'screenshots'>(initialTab);
+  const [recordings, setRecordings] = useState<RecordingItem[]>(initialRecordings);
+  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>(initialScreenshots);
+  const [isLoading, setIsLoading] = useState<boolean>(
+    initialRecordings.length === 0 && initialScreenshots.length === 0
+  );
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
@@ -58,6 +88,12 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
   const [renameScreenshotTarget, setRenameScreenshotTarget] = useState<ScreenshotItem | null>(null);
   const [renameScreenshotValue, setRenameScreenshotValue] = useState<string>('');
   const [renameScreenshotError, setRenameScreenshotError] = useState<string | null>(null);
+
+  // Video Editor & Export lock/notification states
+  const [editTarget, setEditTarget] = useState<RecordingItem | null>(null);
+  const [activeExportJob, setActiveExportJob] = useState<ExportJobStatus | null>(initialExportJob);
+  const [exportToast, setExportToast] = useState<{ jobId: string; outputFilename: string } | null>(null);
+  const [libraryActionError, setLibraryActionError] = useState<string | null>(null);
 
   const fetchRecordings = async () => {
     setIsLoading(true);
@@ -94,35 +130,59 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
     fetchScreenshots();
   };
 
+  const fetchTrimStatus = async () => {
+    try {
+      const authToken = getSessionAuthToken();
+      const headers: Record<string, string> = {};
+      if (authToken) headers['X-OpenScreenRec-Token'] = authToken;
+      const res = await fetch('/api/recordings/trim/status', {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (data?.success && data?.job) {
+        setActiveExportJob(data.job.state === 'Idle' ? null : (data.job as ExportJobStatus));
+      }
+    } catch {
+      // Ignore transient status poll errors
+    }
+  };
+
   useEffect(() => {
     refreshAll();
+    void fetchTrimStatus();
 
-    // Listen to real-time library updates from SSE
-    const handleSseMessage = (e: MessageEvent) => {
-      try {
-        const msg = JSON.parse(e.data);
-        if (msg.type === 'library_updated') {
-          console.log('[Library] SSE library_updated event received. Refreshing list...');
-          refreshAll();
+    const unsubscribe = subscribeAuthenticatedSse({
+      url: '/api/events',
+      authToken: getSessionAuthToken(),
+      onReconnect: () => {
+        void fetchTrimStatus();
+      },
+      onMessage: (rawData) => {
+        try {
+          const msg = JSON.parse(rawData);
+          if (msg.type === 'library_updated') {
+            refreshAll();
+          } else if (msg.type === 'trim_progress' && msg.payload) {
+            const incoming = msg.payload as ExportJobStatus;
+            setActiveExportJob(incoming.state === 'Idle' ? null : incoming);
+            if (incoming.state === 'Completed' && incoming.output_filename) {
+              setExportToast({
+                jobId: incoming.job_id,
+                outputFilename: incoming.output_filename,
+              });
+            }
+          }
+        } catch {
+          // Ignore heartbeat pings
         }
-      } catch (err) {
-        // ping or ignore
-      }
-    };
-
-    let evtSource: EventSource | null = null;
-    try {
-      evtSource = new EventSource('/api/events');
-      evtSource.addEventListener('message', handleSseMessage);
-    } catch (e) {
-      // fallback
-    }
+      },
+    });
 
     return () => {
-      if (evtSource) {
-        evtSource.removeEventListener('message', handleSseMessage);
-        evtSource.close();
-      }
+      unsubscribe();
     };
   }, []);
 
@@ -172,9 +232,9 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     setIsDeleting(true);
+    setLibraryActionError(null);
     try {
-      const initialData = typeof window !== 'undefined' ? (window as any).__INITIAL_DATA__ : null;
-      const authToken = initialData?.auth_token;
+      const authToken = getSessionAuthToken();
 
       const res = await fetch('/api/recordings/delete', {
         method: 'POST',
@@ -187,14 +247,18 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
 
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `HTTP ${res.status}`);
+        if (res.status === 409) {
+          void fetchTrimStatus();
+        }
+        throw new Error(mapTrimHttpError(res.status, body));
       }
 
       setRecordings((prev) => prev.filter((r) => r.id !== deleteTarget.id));
       setDeleteTarget(null);
     } catch (err: any) {
       console.error('[Library] Delete failed:', err);
-      alert(`Delete failed: ${err.message}`);
+      setLibraryActionError(err.message || 'Delete failed');
+      setDeleteTarget(null);
     } finally {
       setIsDeleting(false);
     }
@@ -204,9 +268,9 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
     if (!renameTarget) return;
     setIsRenaming(true);
     setRenameError(null);
+    setLibraryActionError(null);
     try {
-      const initialData = typeof window !== 'undefined' ? (window as any).__INITIAL_DATA__ : null;
-      const authToken = initialData?.auth_token;
+      const authToken = getSessionAuthToken();
 
       const res = await fetch('/api/recordings/rename', {
         method: 'POST',
@@ -223,7 +287,10 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
 
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(body.error || `HTTP ${res.status}`);
+        if (res.status === 409) {
+          void fetchTrimStatus();
+        }
+        throw new Error(mapTrimHttpError(res.status, body));
       }
 
       if (body.item) {
@@ -594,6 +661,42 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
 
       {/* Main Content Area */}
       <div className="flex-1 overflow-y-auto p-6">
+        {exportToast && (
+          <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-emerald-500/10 border border-emerald-500/30 rounded-lg text-emerald-300 text-xs mb-4">
+            <div className="flex items-center gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+              <span className="truncate">
+                Trimmed export ready: <span className="font-mono text-white">{exportToast.outputFilename}</span>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setExportToast(null)}
+              aria-label="Dismiss export notification"
+              className="text-emerald-300 hover:text-white p-0.5 rounded"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {libraryActionError && (
+          <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-amber-500/10 border border-amber-500/30 rounded-lg text-amber-300 text-xs mb-4">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+              <span>{libraryActionError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLibraryActionError(null)}
+              aria-label="Dismiss library action error"
+              className="text-amber-300 hover:text-white p-0.5 rounded"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {error && (
           <div className="flex items-center gap-2 px-4 py-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-400 text-xs mb-4">
             <AlertTriangle className="w-4 h-4" />
@@ -689,36 +792,70 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
                       <div className="flex items-center justify-between pt-2 border-t border-zinc-800/60">
                         <div className="flex items-center space-x-1">
                           <button
-                            onClick={() => handlePlay(rec)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handlePlay(rec);
+                            }}
                             className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors"
                             title="Play recording"
                           >
                             <Play className="w-3.5 h-3.5 fill-current" />
                           </button>
+                          {isEditableMp4Recording(rec) && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditTarget(rec);
+                              }}
+                              aria-label={`Trim ${rec.filename}`}
+                              className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors"
+                              title="Trim / Edit video"
+                            >
+                              <Scissors className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
-                            onClick={() => handleReveal(rec)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleReveal(rec);
+                            }}
                             className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors"
                             title="Reveal in File Explorer"
                           >
                             <Folder className="w-3.5 h-3.5" />
                           </button>
                           <button
-                            onClick={() => {
+                            disabled={isSourceLockedByJob(activeExportJob, rec.id)}
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setRenameTarget(rec);
                               setRenameValue(rec.filename.replace(/\.mp4$/i, ''));
                               setRenameError(null);
                             }}
-                            className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors"
-                            title="Rename"
+                            className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                            title={
+                              isSourceLockedByJob(activeExportJob, rec.id)
+                                ? 'Locked while exporting'
+                                : 'Rename'
+                            }
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
 
                         <button
-                          onClick={() => setDeleteTarget(rec)}
-                          className="p-1.5 text-zinc-500 hover:text-red-400 rounded hover:bg-zinc-800 transition-colors"
-                          title="Delete recording"
+                          disabled={isSourceLockedByJob(activeExportJob, rec.id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDeleteTarget(rec);
+                          }}
+                          className="p-1.5 text-zinc-500 hover:text-red-400 rounded hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={
+                            isSourceLockedByJob(activeExportJob, rec.id)
+                              ? 'Locked while exporting'
+                              : 'Delete recording'
+                          }
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -773,34 +910,68 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
                         <td className="py-2.5 px-4 text-right">
                           <div className="flex items-center justify-end space-x-1">
                             <button
-                              onClick={() => handlePlay(rec)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handlePlay(rec);
+                              }}
                               className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors"
                               title="Play"
                             >
                               <Play className="w-3.5 h-3.5 fill-current" />
                             </button>
+                            {isEditableMp4Recording(rec) && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditTarget(rec);
+                                }}
+                                aria-label={`Trim ${rec.filename}`}
+                                className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors"
+                                title="Trim / Edit video"
+                              >
+                                <Scissors className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             <button
-                              onClick={() => handleReveal(rec)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleReveal(rec);
+                              }}
                               className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors"
                               title="Reveal"
                             >
                               <Folder className="w-3.5 h-3.5" />
                             </button>
                             <button
-                              onClick={() => {
+                              disabled={isSourceLockedByJob(activeExportJob, rec.id)}
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 setRenameTarget(rec);
                                 setRenameValue(rec.filename.replace(/\.mp4$/i, ''));
                                 setRenameError(null);
                               }}
-                              className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors"
-                              title="Rename"
+                              className="p-1.5 text-zinc-400 hover:text-white rounded hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                              title={
+                                isSourceLockedByJob(activeExportJob, rec.id)
+                                  ? 'Locked while exporting'
+                                  : 'Rename'
+                              }
                             >
                               <Edit2 className="w-3.5 h-3.5" />
                             </button>
                             <button
-                              onClick={() => setDeleteTarget(rec)}
-                              className="p-1.5 text-zinc-500 hover:text-red-400 rounded hover:bg-zinc-800 transition-colors"
-                              title="Delete"
+                              disabled={isSourceLockedByJob(activeExportJob, rec.id)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDeleteTarget(rec);
+                              }}
+                              className="p-1.5 text-zinc-500 hover:text-red-400 rounded hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                              title={
+                                isSourceLockedByJob(activeExportJob, rec.id)
+                                  ? 'Locked while exporting'
+                                  : 'Delete'
+                              }
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -1254,6 +1425,27 @@ export const RecordingLibrary: React.FC<RecordingLibraryProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {editTarget && (
+        <VideoEditorModal
+          recording={editTarget}
+          hardwarePreference={encoderMode}
+          recordingState={recordingState}
+          onClose={() => setEditTarget(null)}
+          onJobStatusChange={(updatedJob) => {
+            setActiveExportJob(updatedJob && updatedJob.state !== 'Idle' ? updatedJob : null);
+          }}
+          onExportCompleted={(completedJob) => {
+            if (completedJob.output_filename) {
+              setExportToast({
+                jobId: completedJob.job_id,
+                outputFilename: completedJob.output_filename,
+              });
+            }
+            refreshAll();
+          }}
+        />
       )}
     </div>
   );

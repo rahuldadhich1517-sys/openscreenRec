@@ -12,6 +12,8 @@ import {
   WebcamDeviceInfo,
 } from './types';
 import { Film, Sliders, X } from 'lucide-react';
+import { subscribeAuthenticatedSse } from './utils/sseClient';
+import { getSessionAuthToken } from './utils/trimEditor';
 
 const DEFAULT_WEBCAM: WebcamConfig = {
   enabled: false,
@@ -147,13 +149,13 @@ export const App: React.FC = () => {
     (window as any).__OPENSCREENREC_OPEN_SETTINGS__ = handleOpenSettings;
     (window as any).__OPENSCREENREC_OPEN_LIBRARY__ = handleOpenLibrary;
 
-    // 3. SSE event listener for real-time updates from Rust
-    let evtSource: EventSource | null = null;
-    try {
-      evtSource = new EventSource('/api/events');
-      evtSource.onmessage = (event) => {
+    // 3. Authenticated SSE event listener for real-time updates from Rust
+    const unsubscribeSse = subscribeAuthenticatedSse({
+      url: '/api/events',
+      authToken: getSessionAuthToken(),
+      onMessage: (rawData) => {
         try {
-          const msg = JSON.parse(event.data);
+          const msg = JSON.parse(rawData);
           if (msg.type === 'open-settings' || msg.type === 'open_settings') {
             handleOpenSettings(msg.payload);
           } else if (msg.type === 'open-library' || msg.type === 'open_library') {
@@ -166,22 +168,18 @@ export const App: React.FC = () => {
             if (msg.payload.state) setState(msg.payload.state as RecordingState);
             if (msg.payload.camera_status) setCameraStatus(msg.payload.camera_status);
           }
-        } catch (e) {
+        } catch {
           // Ignore parse errors on keepalive ping
         }
-      };
-    } catch (err) {
-      // Ignore if SSE unavailable
-    }
+      },
+    });
 
     return () => {
       window.removeEventListener('openscreenrec:open-settings', handleOpenSettings as any);
       window.removeEventListener('openscreenrec:open-library', handleOpenLibrary as any);
       delete (window as any).__OPENSCREENREC_OPEN_SETTINGS__;
       delete (window as any).__OPENSCREENREC_OPEN_LIBRARY__;
-      if (evtSource) {
-        evtSource.close();
-      }
+      unsubscribeSse();
     };
   }, [isDedicatedAppWindow, activeTab]);
 
@@ -285,6 +283,8 @@ export const App: React.FC = () => {
           {activeTab === 'library' ? (
             <RecordingLibrary
               outputDirectory={config.output_directory}
+              encoderMode={config.video.encoder_mode}
+              recordingState={state}
               onClose={handleCloseWindow}
               onOpenSettings={() => setActiveTab('settings')}
             />
@@ -407,6 +407,8 @@ export const App: React.FC = () => {
               {activeTab === 'library' ? (
                 <RecordingLibrary
                   outputDirectory={config.output_directory}
+                  encoderMode={config.video.encoder_mode}
+                  recordingState={state}
                   onClose={() => setIsModalOpen(false)}
                   onOpenSettings={() => setActiveTab('settings')}
                 />

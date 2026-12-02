@@ -1,6 +1,21 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use screenrec_core::error::{AppError, AppResult};
 use windows::Win32::Media::MediaFoundation::*;
+
+/// Media Foundation's URL resolver (`MFCreateSourceReaderFromURL` / `MFCreateSinkWriterFromURL`)
+/// rejects Windows verbatim `\\?\` path prefixes produced by `fs::canonicalize()`. Strip that
+/// prefix into a standard Win32 or UNC path while preserving path validity.
+pub(crate) fn path_to_mf_url_string(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        Some(format!(r"\\{}", unc))
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        Some(local.to_string())
+    } else {
+        Some(raw.to_string())
+    }
+}
 
 static MF_INITIALIZED: AtomicBool = AtomicBool::new(false);
 

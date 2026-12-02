@@ -1,7 +1,12 @@
+use crate::export_coordinator::{
+    AdmissionConflict, CancelExportError, ExportJobCoordinator, ExportJobState,
+    RecordingAdmissionGuard, StartExportError, StartExportRequest,
+};
 use screenrec_capture::{
     CameraCoordinatorState, CameraCoordinatorStatus, CameraSessionCoordinator,
 };
 use screenrec_core::config::AppConfig;
+use screenrec_encoder::HardwarePreference;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -50,13 +55,21 @@ impl Default for SettingsPayload {
 
 pub type ConfigChangedCallback = Arc<dyn Fn(AppConfig) + Send + Sync>;
 
+const MAX_SSE_CLIENTS: usize = 32;
+const SSE_CLIENT_QUEUE_CAPACITY: usize = 64;
+
+struct SseSubscriber {
+    tx: crossbeam_channel::Sender<String>,
+    allow_trim_events: bool,
+}
+
 struct ServerState {
     payload: RwLock<SettingsPayload>,
-    sse_clients: Mutex<Vec<crossbeam_channel::Sender<String>>>,
+    sse_clients: Mutex<Vec<SseSubscriber>>,
     auth_token: String,
     on_config_changed: Mutex<Option<ConfigChangedCallback>>,
     camera_coordinator: Arc<CameraSessionCoordinator>,
-    recording_state: RwLock<String>,
+    export_coordinator: Arc<ExportJobCoordinator>,
     stream_tickets: crate::stream::StreamTicketRegistry,
 }
 
@@ -87,6 +100,8 @@ impl SettingsWindow {
 
         let auth_token = generate_session_token();
 
+        let export_coordinator = ExportJobCoordinator::with_rng(ticket_rng);
+
         let state = Arc::new(ServerState {
             payload: RwLock::new(SettingsPayload {
                 auth_token: Some(auth_token.clone()),
@@ -96,7 +111,7 @@ impl SettingsWindow {
             auth_token,
             on_config_changed: Mutex::new(None),
             camera_coordinator: Arc::clone(&camera_coordinator),
-            recording_state: RwLock::new("Idle".to_string()),
+            export_coordinator: Arc::clone(&export_coordinator),
             stream_tickets: crate::stream::StreamTicketRegistry::with_limits_and_rng(
                 Duration::from_secs(crate::stream::DEFAULT_STREAM_TICKET_TTL_SECS),
                 crate::stream::DEFAULT_MAX_TICKET_USES,
@@ -108,6 +123,19 @@ impl SettingsWindow {
         let state_for_cam = Arc::clone(&state);
         camera_coordinator.set_on_status_changed(move |cam_status| {
             broadcast_sse_event(&state_for_cam, "webcam_status_changed", serde_json::json!(cam_status));
+        });
+
+        // Push trim export progress & library updates to connected SSE UI clients
+        let state_for_export = Arc::clone(&state);
+        export_coordinator.set_event_sink(move |event_type, payload| {
+            if event_type == "library_updated" {
+                broadcast_sse_raw(&state_for_export, format!(
+                    "data: {}\n\n",
+                    serde_json::json!({ "type": "library_updated" })
+                ));
+            } else {
+                broadcast_sse_event(&state_for_export, event_type, payload);
+            }
         });
 
         let child_process = Arc::new(Mutex::new(None));
@@ -163,10 +191,33 @@ impl SettingsWindow {
         Arc::clone(&self.state.camera_coordinator)
     }
 
+    pub fn export_coordinator(&self) -> Arc<ExportJobCoordinator> {
+        Arc::clone(&self.state.export_coordinator)
+    }
+
+    pub fn try_begin_recording(&self) -> Result<RecordingAdmissionGuard, AdmissionConflict> {
+        let guard = self.state.export_coordinator.try_begin_recording()?;
+        let cam_status = self.state.camera_coordinator.status();
+        broadcast_sse_event(
+            &self.state,
+            "recording_state_changed",
+            serde_json::json!({
+                "state": "SelectingRegion",
+                "camera_status": cam_status
+            }),
+        );
+        Ok(guard)
+    }
+
+    pub fn cleanup_stale_partial_exports(&self) -> usize {
+        let output_dir = { self.state.payload.read().unwrap().config.output_directory.clone() };
+        self.state
+            .export_coordinator
+            .cleanup_stale_staging_in_dir(&output_dir)
+    }
+
     pub fn set_recording_state(&self, rec_state: &str) {
-        if let Ok(mut g) = self.state.recording_state.write() {
-            *g = rec_state.to_string();
-        }
+        self.state.export_coordinator.set_recording_state(rec_state);
         let cam_status = self.state.camera_coordinator.status();
         broadcast_sse_event(
             &self.state,
@@ -222,7 +273,7 @@ impl SettingsWindow {
         // Ensure current auth_token and live coordinator/recording state are attached
         payload.auth_token = Some(self.state.auth_token.clone());
         payload.camera_status = Some(self.state.camera_coordinator.status());
-        payload.recording_state = Some(self.state.recording_state.read().unwrap().clone());
+        payload.recording_state = Some(self.state.export_coordinator.recording_state());
 
         // 1. Update internal payload cache
         {
@@ -298,11 +349,13 @@ impl SettingsWindow {
     }
 
     pub fn notify_library_updated(&self) {
-        let msg = format!("data: {}\n\n", serde_json::json!({
-            "type": "library_updated"
-        }));
-        let mut clients = self.state.sse_clients.lock().unwrap();
-        clients.retain(|sender| sender.send(msg.clone()).is_ok());
+        let msg = format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "type": "library_updated"
+            })
+        );
+        broadcast_sse_raw(&self.state, msg);
     }
 
     pub fn close(&self) {
@@ -312,10 +365,21 @@ impl SettingsWindow {
         self.state
             .camera_coordinator
             .stop_preview(Some("settings_window_closed"));
+        let _ = self.cleanup_stale_partial_exports();
         let mut proc_guard = self.child_process.lock().unwrap();
         if let Some(mut child) = proc_guard.take() {
             let _ = child.kill();
         }
+    }
+
+    /// Shutdown hook for full application exit: cooperatively cancels any active export worker
+    /// and waits for Media Foundation COM handles to close before sweeping stale staging files.
+    pub fn shutdown(&self) {
+        self.close();
+        self.state
+            .export_coordinator
+            .shutdown_and_wait(Duration::from_secs(5));
+        let _ = self.cleanup_stale_partial_exports();
     }
 
     /// Issue a read-only stream ticket with a custom TTL (used for route-level expiry testing).
@@ -583,6 +647,23 @@ fn validate_directory_write_access(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn broadcast_sse_raw_filtered(state: &ServerState, msg: String, trim_only: bool) {
+    let mut clients = state.sse_clients.lock().unwrap();
+    clients.retain(|sub| {
+        if trim_only && !sub.allow_trim_events {
+            return true;
+        }
+        match sub.tx.try_send(msg.clone()) {
+            Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => true,
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+        }
+    });
+}
+
+fn broadcast_sse_raw(state: &ServerState, msg: String) {
+    broadcast_sse_raw_filtered(state, msg, false);
+}
+
 fn broadcast_sse_event(state: &ServerState, event_type: &str, payload: serde_json::Value) {
     let msg = format!(
         "data: {}\n\n",
@@ -591,8 +672,7 @@ fn broadcast_sse_event(state: &ServerState, event_type: &str, payload: serde_jso
             "payload": payload
         })
     );
-    let mut clients = state.sse_clients.lock().unwrap();
-    clients.retain(|sender| sender.send(msg.clone()).is_ok());
+    broadcast_sse_raw_filtered(state, msg, event_type == "trim_progress");
 }
 
 fn write_stream_ticket_response(
@@ -838,7 +918,7 @@ fn handle_connection(
             let mut payload = { state.payload.read().unwrap().clone() };
             payload.auth_token = Some(state.auth_token.clone());
             payload.camera_status = Some(state.camera_coordinator.status());
-            payload.recording_state = Some(state.recording_state.read().unwrap().clone());
+            payload.recording_state = Some(state.export_coordinator.recording_state());
             let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
             let script_tag = format!(
                 r#"<script>window.__INITIAL_DATA__ = {};</script>"#,
@@ -892,7 +972,7 @@ fn handle_connection(
         let mut payload = { state.payload.read().unwrap().clone() };
         payload.auth_token = Some(state.auth_token.clone());
         payload.camera_status = Some(state.camera_coordinator.status());
-        payload.recording_state = Some(state.recording_state.read().unwrap().clone());
+        payload.recording_state = Some(state.export_coordinator.recording_state());
         let json_bytes = serde_json::to_vec(&payload).unwrap_or_default();
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
@@ -904,7 +984,7 @@ fn handle_connection(
         // Non-streaming enumeration + selected device + live coordinator state
         let devices = state.camera_coordinator.enumerate_devices().unwrap_or_default();
         let camera_status = state.camera_coordinator.status();
-        let recording_state = state.recording_state.read().unwrap().clone();
+        let recording_state = state.export_coordinator.recording_state();
         let webcam_cfg = { state.payload.read().unwrap().config.webcam.clone() };
         let selected_device_missing = webcam_cfg
             .device_id
@@ -1094,16 +1174,39 @@ fn handle_connection(
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.write_all(&json_bytes);
     } else if clean_path == "/api/events" && method == "GET" {
-        // SSE stream
-        let initial_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-        if stream.write_all(initial_header.as_bytes()).is_err() {
-            return;
+        // SSE stream with bounded subscriber queue and session-authenticated trim hydration.
+        // Register the subscriber channel BEFORE flushing response headers so no immediate
+        // client action following header receipt can race ahead of registration.
+        let allow_trim_events = is_token_valid();
+        let (tx, rx) = crossbeam_channel::bounded(SSE_CLIENT_QUEUE_CAPACITY);
+        if allow_trim_events {
+            let latest_trim = state.export_coordinator.current_or_latest_status();
+            if latest_trim.state != ExportJobState::Idle {
+                let init_msg = format!(
+                    "data: {}\n\n",
+                    serde_json::json!({
+                        "type": "trim_progress",
+                        "payload": latest_trim,
+                    })
+                );
+                let _ = tx.try_send(init_msg);
+            }
         }
-
-        let (tx, rx) = crossbeam_channel::unbounded();
         {
             let mut clients = state.sse_clients.lock().unwrap();
-            clients.push(tx);
+            clients.retain(|sub| !sub.tx.is_full());
+            while clients.len() >= MAX_SSE_CLIENTS {
+                clients.remove(0);
+            }
+            clients.push(SseSubscriber {
+                tx,
+                allow_trim_events,
+            });
+        }
+
+        let initial_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store, no-cache\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n";
+        if stream.write_all(initial_header.as_bytes()).is_err() {
+            return;
         }
 
         loop {
@@ -1128,6 +1231,8 @@ fn handle_connection(
         state
             .camera_coordinator
             .stop_preview(Some("settings_window_closed"));
+        let output_dir = { state.payload.read().unwrap().config.output_directory.clone() };
+        let _ = state.export_coordinator.cleanup_stale_staging_in_dir(&output_dir);
         let mut proc_guard = child_process.lock().unwrap();
         if let Some(mut child) = proc_guard.take() {
             let _ = child.kill();
@@ -1310,12 +1415,7 @@ fn handle_connection(
             }
         }
 
-        let sse_msg = format!("data: {}\n\n", serde_json::json!({
-            "type": "config_updated",
-            "payload": default_config
-        }));
-        let mut clients = state.sse_clients.lock().unwrap();
-        clients.retain(|sender| sender.send(sse_msg.clone()).is_ok());
+        broadcast_sse_event(&state, "config_updated", serde_json::json!(default_config));
 
         let resp_json = serde_json::json!({ "success": true, "config": default_config });
         let resp_bytes = serde_json::to_vec(&resp_json).unwrap_or_default();
@@ -1501,6 +1601,256 @@ fn handle_connection(
         }
         let response = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(response.as_bytes());
+    } else if clean_path == "/api/recordings/trim" && method == "POST" {
+        if !is_token_valid() {
+            let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 19\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nUnauthorized Token";
+            let _ = stream.write_all(response.as_bytes());
+            return;
+        }
+
+        let Ok(raw_val) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            send_json_response(
+                &mut stream,
+                "400 Bad Request",
+                serde_json::json!({ "success": false, "code": "INVALID_JSON", "error": "Invalid JSON payload" }),
+                false,
+            );
+            return;
+        };
+
+        // Explicitly reject any client-supplied filesystem paths or directory overrides.
+        if let Some(obj) = raw_val.as_object() {
+            for forbidden_key in [
+                "path",
+                "source_path",
+                "output_path",
+                "staging_path",
+                "output_dir",
+                "output_directory",
+            ] {
+                if obj.contains_key(forbidden_key) {
+                    send_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        serde_json::json!({
+                            "success": false,
+                            "code": "FORBIDDEN_PATH_FIELD",
+                            "error": "Client-supplied filesystem paths are not permitted"
+                        }),
+                        false,
+                    );
+                    return;
+                }
+            }
+        }
+
+        #[derive(Deserialize)]
+        struct TrimStartPayload {
+            id: String,
+            start_ms: Option<u64>,
+            end_ms: Option<u64>,
+            start_100ns: Option<i64>,
+            end_100ns: Option<i64>,
+            output_name: Option<String>,
+            hardware_preference: Option<String>,
+        }
+
+        let Ok(req) = serde_json::from_value::<TrimStartPayload>(raw_val) else {
+            send_json_response(
+                &mut stream,
+                "400 Bad Request",
+                serde_json::json!({ "success": false, "code": "INVALID_REQUEST", "error": "Missing or invalid trim request fields" }),
+                false,
+            );
+            return;
+        };
+
+        let hw_pref = match req.hardware_preference.as_deref() {
+            None => HardwarePreference::Auto,
+            Some("auto") | Some("Auto") => HardwarePreference::Auto,
+            Some("hardware") | Some("Hardware") => HardwarePreference::Hardware,
+            Some("software") | Some("Software") => HardwarePreference::Software,
+            Some(_) => {
+                send_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    serde_json::json!({
+                        "success": false,
+                        "code": "INVALID_HARDWARE_PREFERENCE",
+                        "error": "Invalid hardware_preference value"
+                    }),
+                    false,
+                );
+                return;
+            }
+        };
+
+        let output_dir = { state.payload.read().unwrap().config.output_directory.clone() };
+        let start_req = StartExportRequest {
+            output_dir,
+            source_id: req.id,
+            start_ms: req.start_ms,
+            end_ms: req.end_ms,
+            start_100ns: req.start_100ns,
+            end_100ns: req.end_100ns,
+            output_name: req.output_name,
+            hardware_preference: hw_pref,
+        };
+
+        match state.export_coordinator.start_export(start_req) {
+            Ok(job) => {
+                let job_id = job.job_id.clone();
+                send_json_response(
+                    &mut stream,
+                    "202 Accepted",
+                    serde_json::json!({
+                        "success": true,
+                        "job_id": job_id,
+                        "job": job,
+                    }),
+                    false,
+                );
+            }
+            Err(StartExportError::BadRequest { code, message }) => {
+                send_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    serde_json::json!({ "success": false, "code": code, "error": message }),
+                    false,
+                );
+            }
+            Err(StartExportError::NotFound { code, message }) => {
+                send_json_response(
+                    &mut stream,
+                    "404 Not Found",
+                    serde_json::json!({ "success": false, "code": code, "error": message }),
+                    false,
+                );
+            }
+            Err(StartExportError::Conflict { code, message }) => {
+                send_json_response(
+                    &mut stream,
+                    "409 Conflict",
+                    serde_json::json!({ "success": false, "code": code, "error": message }),
+                    false,
+                );
+            }
+            Err(StartExportError::Internal { code, message }) => {
+                send_json_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    serde_json::json!({ "success": false, "code": code, "error": message }),
+                    false,
+                );
+            }
+        }
+    } else if clean_path == "/api/recordings/trim/cancel" && method == "POST" {
+        if !is_token_valid() {
+            let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 19\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nUnauthorized Token";
+            let _ = stream.write_all(response.as_bytes());
+            return;
+        }
+
+        #[derive(Deserialize, Default)]
+        struct CancelPayload {
+            job_id: Option<String>,
+        }
+        let req = if body.is_empty() {
+            CancelPayload::default()
+        } else if let Ok(parsed) = serde_json::from_slice::<CancelPayload>(&body) {
+            parsed
+        } else {
+            send_json_response(
+                &mut stream,
+                "400 Bad Request",
+                serde_json::json!({ "success": false, "code": "INVALID_JSON", "error": "Invalid JSON payload" }),
+                false,
+            );
+            return;
+        };
+
+        match state
+            .export_coordinator
+            .cancel_export(req.job_id.as_deref())
+        {
+            Ok(job) => {
+                let status_line = if job.is_active {
+                    "202 Accepted"
+                } else {
+                    "200 OK"
+                };
+                send_json_response(
+                    &mut stream,
+                    status_line,
+                    serde_json::json!({
+                        "success": true,
+                        "job_id": job.job_id.clone(),
+                        "job": job,
+                    }),
+                    false,
+                );
+            }
+            Err(CancelExportError::NotFound(msg)) => {
+                send_json_response(
+                    &mut stream,
+                    "404 Not Found",
+                    serde_json::json!({ "success": false, "code": "JOB_NOT_FOUND", "error": msg }),
+                    false,
+                );
+            }
+            Err(CancelExportError::NotActive(job)) => {
+                send_json_response(
+                    &mut stream,
+                    "409 Conflict",
+                    serde_json::json!({
+                        "success": false,
+                        "code": "JOB_NOT_ACTIVE",
+                        "error": "Export job is already in a terminal state",
+                        "job": job,
+                    }),
+                    false,
+                );
+            }
+        }
+    } else if clean_path == "/api/recordings/trim/status" && method == "GET" {
+        if !is_token_valid() {
+            let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 19\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nUnauthorized Token";
+            let _ = stream.write_all(response.as_bytes());
+            return;
+        }
+
+        if let Some(job_id) = parse_query_param(query_str, "job_id").filter(|s| !s.is_empty()) {
+            match state.export_coordinator.status_for_job(&job_id) {
+                Some(job) => {
+                    send_json_response(
+                        &mut stream,
+                        "200 OK",
+                        serde_json::json!({ "success": true, "job": job }),
+                        false,
+                    );
+                }
+                None => {
+                    send_json_response(
+                        &mut stream,
+                        "404 Not Found",
+                        serde_json::json!({
+                            "success": false,
+                            "code": "JOB_NOT_FOUND",
+                            "error": "Export job not found"
+                        }),
+                        false,
+                    );
+                }
+            }
+        } else {
+            let job = state.export_coordinator.current_or_latest_status();
+            send_json_response(
+                &mut stream,
+                "200 OK",
+                serde_json::json!({ "success": true, "job": job }),
+                false,
+            );
+        }
     } else if clean_path == "/api/recordings/rename" && method == "POST" {
         if !is_token_valid() {
             let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 19\r\nConnection: close\r\n\r\nUnauthorized Token";
@@ -1514,14 +1864,28 @@ fn handle_connection(
             new_name: String,
         }
         if let Ok(req) = serde_json::from_slice::<RenamePayload>(&body) {
+            let _mutation_guard = match state.export_coordinator.begin_source_mutation(&req.id) {
+                Ok(g) => g,
+                Err(msg) => {
+                    send_json_response(
+                        &mut stream,
+                        "409 Conflict",
+                        serde_json::json!({
+                            "success": false,
+                            "code": "SOURCE_LOCKED_BY_EXPORT",
+                            "error": msg
+                        }),
+                        false,
+                    );
+                    return;
+                }
+            };
             let output_dir = { state.payload.read().unwrap().config.output_directory.clone() };
             match screenrec_core::rename_recording(&output_dir, &req.id, &req.new_name) {
                 Ok(item) => {
                     crate::thumbnail::invalidate_thumbnail(&req.id);
                     state.stream_tickets.invalidate_for_recording(&req.id);
-                    let sse_msg = format!("data: {}\n\n", serde_json::json!({ "type": "library_updated" }));
-                    let mut clients = state.sse_clients.lock().unwrap();
-                    clients.retain(|sender| sender.send(sse_msg.clone()).is_ok());
+                    broadcast_sse_raw(&state, format!("data: {}\n\n", serde_json::json!({ "type": "library_updated" })));
 
                     let json = serde_json::json!({ "success": true, "item": item });
                     let resp = format!(
@@ -1558,14 +1922,28 @@ fn handle_connection(
             id: String,
         }
         if let Ok(req) = serde_json::from_slice::<IdPayload>(&body) {
+            let _mutation_guard = match state.export_coordinator.begin_source_mutation(&req.id) {
+                Ok(g) => g,
+                Err(msg) => {
+                    send_json_response(
+                        &mut stream,
+                        "409 Conflict",
+                        serde_json::json!({
+                            "success": false,
+                            "code": "SOURCE_LOCKED_BY_EXPORT",
+                            "error": msg
+                        }),
+                        false,
+                    );
+                    return;
+                }
+            };
             let output_dir = { state.payload.read().unwrap().config.output_directory.clone() };
             match screenrec_core::delete_recording(&output_dir, &req.id) {
                 Ok(()) => {
                     crate::thumbnail::invalidate_thumbnail(&req.id);
                     state.stream_tickets.invalidate_for_recording(&req.id);
-                    let sse_msg = format!("data: {}\n\n", serde_json::json!({ "type": "library_updated" }));
-                    let mut clients = state.sse_clients.lock().unwrap();
-                    clients.retain(|sender| sender.send(sse_msg.clone()).is_ok());
+                    broadcast_sse_raw(&state, format!("data: {}\n\n", serde_json::json!({ "type": "library_updated" })));
 
                     let json = serde_json::json!({ "success": true });
                     let resp = format!(
@@ -1724,9 +2102,7 @@ fn handle_connection(
             let screenshots_dir = { state.payload.read().unwrap().config.screenshots_directory() };
             match screenrec_core::rename_screenshot(&screenshots_dir, &req.id, &req.new_name) {
                 Ok(item) => {
-                    let sse_msg = format!("data: {}\n\n", serde_json::json!({ "type": "library_updated" }));
-                    let mut clients = state.sse_clients.lock().unwrap();
-                    clients.retain(|sender| sender.send(sse_msg.clone()).is_ok());
+                    broadcast_sse_raw(&state, format!("data: {}\n\n", serde_json::json!({ "type": "library_updated" })));
 
                     let json = serde_json::json!({ "success": true, "item": item });
                     let resp = format!(
@@ -1766,9 +2142,7 @@ fn handle_connection(
             let screenshots_dir = { state.payload.read().unwrap().config.screenshots_directory() };
             match screenrec_core::delete_screenshot(&screenshots_dir, &req.id) {
                 Ok(()) => {
-                    let sse_msg = format!("data: {}\n\n", serde_json::json!({ "type": "library_updated" }));
-                    let mut clients = state.sse_clients.lock().unwrap();
-                    clients.retain(|sender| sender.send(sse_msg.clone()).is_ok());
+                    broadcast_sse_raw(&state, format!("data: {}\n\n", serde_json::json!({ "type": "library_updated" })));
 
                     let json = serde_json::json!({ "success": true });
                     let resp = format!(

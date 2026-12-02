@@ -8,7 +8,10 @@ use crossbeam_channel::select;
 use screenrec_capture::CaptureTarget;
 use screenrec_core::config::{AppConfig, VideoConfig};
 use screenrec_core::state::{RecordingAction, RecordingState, StateMachine};
-use screenrec_desktop_shell::{DesktopShell, SettingsPayload, SettingsWindow, ShellAction};
+use screenrec_desktop_shell::{
+    AdmissionConflict, DesktopShell, RecordingAdmissionGuard, SettingsPayload, SettingsWindow,
+    ShellAction,
+};
 use screenrec_display::DisplayManager;
 use screenrec_encoder::{enumerate_h264_encoders, Mp4VideoEncoder, VideoEncoderConfig, AudioEncoderConfig};
 use screenrec_audio::{
@@ -834,6 +837,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let desktop_shell = DesktopShell::new()?;
     let camera_coordinator = screenrec_capture::CameraSessionCoordinator::new();
     let settings_window = SettingsWindow::new_with_coordinator(camera_coordinator.clone());
+    settings_window.update_config_snapshot(&config);
+    let cleaned_stale = settings_window.cleanup_stale_partial_exports();
+    if cleaned_stale > 0 {
+        println!(
+            "[Startup] Cleaned {} stale .partial.mp4 export staging artifact(s)",
+            cleaned_stale
+        );
+    }
     let (config_tx, config_rx) = crossbeam_channel::unbounded::<AppConfig>();
     settings_window.set_on_config_changed(move |new_cfg| {
         let _ = config_tx.send(new_cfg);
@@ -848,6 +859,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shell_rx = desktop_shell.actions();
     let status_tick = crossbeam_channel::tick(Duration::from_millis(500));
     let mut active_recording: Option<ActiveRecording> = None;
+    let mut active_recording_guard: Option<RecordingAdmissionGuard> = None;
 
     loop {
         select! {
@@ -861,7 +873,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             recv(hotkey_rx) -> event => {
                 if let Ok(evt) = event {
-                    handle_hotkey_event(evt, &mut state_machine, &mut active_recording, &config, &settings_window, &desktop_shell, &camera_coordinator);
+                    handle_hotkey_event(evt, &mut state_machine, &mut active_recording, &mut active_recording_guard, &config, &settings_window, &desktop_shell, &camera_coordinator);
                 }
             }
             recv(shell_rx) -> action => {
@@ -869,7 +881,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match act {
                         ShellAction::RecordToggle => {
                             println!("[ShellAction] Record toggle requested from UI");
-                            handle_capture_request(&mut state_machine, &mut active_recording, &config, &settings_window, &desktop_shell, &camera_coordinator);
+                            handle_capture_request(&mut state_machine, &mut active_recording, &mut active_recording_guard, &config, &settings_window, &desktop_shell, &camera_coordinator);
                         }
                         ShellAction::PauseResume => {
                             handle_pause_resume_request(&mut state_machine, &mut active_recording, &settings_window);
@@ -938,11 +950,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Stop active preview or recording cleanly before shutdown
+    // Stop active preview, recording, or export cleanly before shutdown
     camera_coordinator.stop_preview(Some("app_shutdown"));
     if let Some(rec) = active_recording.take() {
         let _ = rec.stop();
     }
+    if let Some(guard) = active_recording_guard.take() {
+        guard.release();
+    }
+    settings_window.shutdown();
 
     println!("[Shutdown] OpenScreenRec exited cleanly.");
     Ok(())
@@ -1126,6 +1142,7 @@ fn handle_hotkey_event(
     event: HotkeyEvent,
     state_machine: &mut StateMachine,
     active_recording: &mut Option<ActiveRecording>,
+    active_recording_guard: &mut Option<RecordingAdmissionGuard>,
     config: &AppConfig,
     settings_window: &SettingsWindow,
     desktop_shell: &DesktopShell,
@@ -1134,7 +1151,7 @@ fn handle_hotkey_event(
     match event {
         HotkeyEvent::RecordToggle => {
             println!("[Hotkey] Alt+S pressed (Record Toggle)");
-            handle_capture_request(state_machine, active_recording, config, settings_window, desktop_shell, camera_coordinator);
+            handle_capture_request(state_machine, active_recording, active_recording_guard, config, settings_window, desktop_shell, camera_coordinator);
         }
         HotkeyEvent::PauseResume => {
             println!("[Hotkey] Alt+Q pressed (Pause/Resume Toggle)");
@@ -1207,6 +1224,7 @@ fn handle_screenshot_request(config: &AppConfig, settings_window: &SettingsWindo
 fn handle_capture_request(
     state_machine: &mut StateMachine,
     active_recording: &mut Option<ActiveRecording>,
+    active_recording_guard: &mut Option<RecordingAdmissionGuard>,
     config: &AppConfig,
     settings_window: &SettingsWindow,
     desktop_shell: &DesktopShell,
@@ -1214,6 +1232,19 @@ fn handle_capture_request(
 ) {
     match state_machine.state() {
         RecordingState::Idle => {
+            let admission_guard = match settings_window.try_begin_recording() {
+                Ok(g) => g,
+                Err(AdmissionConflict::ExportInProgress { job_id }) => {
+                    println!(
+                        "[Capture] Recording start rejected while export job '{}' is active.",
+                        job_id
+                    );
+                    return;
+                }
+                Err(AdmissionConflict::RecordingAlreadyActive) => {
+                    return;
+                }
+            };
             let _ = state_machine.transition(RecordingAction::TriggerCapture);
             println!("[Capture] State -> SelectingRegion. Opening interactive overlay...");
 
@@ -1238,6 +1269,7 @@ fn handle_capture_request(
                     ) {
                         Ok(session) => {
                             *active_recording = Some(session);
+                            *active_recording_guard = Some(admission_guard);
                             desktop_shell.update_status(
                                 true,
                                 config.audio.microphone_muted,
@@ -1253,6 +1285,7 @@ fn handle_capture_request(
                             let _ = state_machine.transition(RecordingAction::Stop);
                             let _ = state_machine.transition(RecordingAction::FinishedFinalizing);
                             desktop_shell.update_status(false, config.audio.microphone_muted, config.audio.system_audio_muted, false);
+                            admission_guard.release();
                             settings_window.set_recording_state("Idle");
                             sync_shell_webcam_status(desktop_shell, config, camera_coordinator, false);
                         }
@@ -1260,10 +1293,14 @@ fn handle_capture_request(
                 }
                 Ok(None) => {
                     let _ = state_machine.transition(RecordingAction::CancelSelection);
+                    admission_guard.release();
+                    settings_window.set_recording_state("Idle");
                     println!("[Capture] Region selection cancelled by user (Esc). State -> Idle");
                 }
                 Err(e) => {
                     let _ = state_machine.transition(RecordingAction::CancelSelection);
+                    admission_guard.release();
+                    settings_window.set_recording_state("Idle");
                     eprintln!("[Capture] Selection error: {:?}. State -> Idle", e);
                 }
             }
@@ -1300,6 +1337,9 @@ fn handle_capture_request(
                 config.audio.system_audio_muted,
                 false,
             );
+            if let Some(guard) = active_recording_guard.take() {
+                guard.release();
+            }
             settings_window.set_recording_state("Idle");
             sync_shell_webcam_status(desktop_shell, config, camera_coordinator, false);
             println!("[Capture] Finalized. State -> Idle");

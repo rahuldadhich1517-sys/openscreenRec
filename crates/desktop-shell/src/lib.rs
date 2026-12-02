@@ -4,9 +4,14 @@ use screenrec_core::geometry::Point;
 use screenrec_display::DisplayManager;
 use std::sync::{Arc, Mutex};
 
+pub mod export_coordinator;
 pub mod settings_window;
 pub mod stream;
 pub mod thumbnail;
+pub use export_coordinator::{
+    AdmissionConflict, DestinationReservation, ExportJobCoordinator, ExportJobState,
+    ExportJobStatus, OperationAdmission, RecordingAdmissionGuard, MAX_EXPORT_JOB_HISTORY,
+};
 pub use settings_window::{SettingsPayload, SettingsWindow};
 pub use thumbnail::copy_image_file_to_clipboard;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};

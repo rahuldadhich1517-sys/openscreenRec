@@ -179,3 +179,47 @@ export interface ScreenshotItem {
   height: number;
   url: string;
 }
+
+export type ExportJobState =
+  | 'Idle'
+  | 'Queued'
+  | 'Preparing'
+  | 'Decoding'
+  | 'Encoding'
+  | 'Finalizing'
+  | 'Validating'
+  | 'Committing'
+  | 'Completed'
+  | 'Failed'
+  | 'Cancelling'
+  | 'Cancelled';
+
+export interface ExportJobStatus {
+  job_id: string;
+  state: ExportJobState;
+  is_active: boolean;
+  source_id: string;
+  output_filename: string;
+  progress_pct: number | null;
+  indeterminate: boolean;
+  active_decoder?: string;
+  active_encoder?: string;
+  error?: string;
+  updated_at_epoch_ms: number;
+}
+
+export interface StreamTicketResponse {
+  success: boolean;
+  ticket?: string;
+  stream_url?: string;
+  expires_in_secs?: number;
+  error?: string;
+}
+
+export interface TrimApiResponse {
+  success: boolean;
+  job_id?: string;
+  job?: ExportJobStatus;
+  code?: string;
+  error?: string;
+}

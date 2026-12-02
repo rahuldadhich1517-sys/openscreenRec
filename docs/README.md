@@ -6,8 +6,14 @@ This directory contains the architecture, engineering specifications, audit trai
 
 ## Documentation Index
 
-### Phase 8 — Basic Video Editor & Non-Destructive Trimming (Planned)
-- **[Phase 8: Basic Video Editor & Non-Destructive Trimming Architecture](file:///C:/Users/Dell/Desktop/New%20folder/docs/implementation/phase-8-video-editor.md)**  
+### Phase 9 — Windows Packaging, Installation & Distribution (Planned)
+- **[Phase 9: Windows Packaging, Installation & Distribution Architecture](./implementation/phase-9-windows-packaging.md)**  
+  *Design and planning specification (no production code modified): PE import & runtime audit (`PE_SUBSYSTEM`, Windows inbox DLLs, `+crt-static` MSVC release CRT strategy, test-only FFmpeg verification), Inno Setup vs WiX vs MSIX comparison selecting Inno Setup 6 (`OpenScreenRec-<version>-windows-x64-setup.exe` + portable ZIP), production bundle layout (`openscreenrec.exe` + `ui/dist/`), Microsoft Edge App Mode (`%LOCALAPPDATA%\OpenScreenRec\edge-profile`) & missing-Edge fallback policy, per-user default / optional per-machine install layout, strict user recording & config preservation across upgrades/uninstall, clean-machine prerequisites, conditional Authenticode signing & SmartScreen plan, reproducible GitHub Actions release pipeline, and clean-VM acceptance checklist.*
+
+### Phase 8 — Basic Video Editor & Non-Destructive Trimming (Complete & Accepted)
+- **[Phase 8: Final Hardware Verification, End-to-End Acceptance & Regression Closure](./implementation/phase-8-final-acceptance.md)**  
+  *Final Phase 8 closure report (`ACCEPTED` on Windows + Intel(R) HD Graphics Family): live WGC + WASAPI + integrated webcam PiP + 4× pause/resume recording trimmed end-to-end via Microsoft Edge App Mode (`?modal=library`) and `VideoEditorModal`, real Intel Quick Sync encoder MFT confirmation vs software fallback telemetry (`d3d11_aware`, `dxva_d3d9_aware`, `dxva_activation = Unknown`), `0.00 ms` external FFprobe/FFmpeg A/V marker sync offset, AAC-LC startup attenuation & 1024-sample padding documentation, SHA-256 source immutability, concurrency/lock/cancellation safety, and full workspace reconciliation (`110` passing Rust tests + `12` passing UI tests).*
+- **[Phase 8: Basic Video Editor & Non-Destructive Trimming Architecture](./implementation/phase-8-video-editor.md)**  
   *Revised design specification (design review only; no code modified): native Edge `<video>` preview using short-lived read-only stream tickets + `GET`/`HEAD` HTTP `206 Partial Content` Range streaming, `[start, end)` `100ns` VFR timestamp model, Stream-Copy vs Native Windows Media Foundation GPU-accelerated frame-accurate re-encoding (`IMFSourceReader` + `Mp4VideoEncoder` with explicit `MF_TRANSCODE_CONTAINERTYPE` & HW/SW MFT selection logging), pre-encode PCM slicing & AAC access-unit/priming distinction, same-volume `.partial.mp4` staging & scanner exclusion, single-export job/source lock concurrency rules, `VideoEditorModal` UI, and 7-step implementation plan.*
 
 ### Phase 7 — Webcam Capture & GPU Picture-in-Picture Overlay

@@ -18,6 +18,9 @@ pub const MIN_TRIM_DURATION_100NS: i64 = 1_000_000;
 const MAX_COLLISION_INDEX: u32 = 10_000;
 const MAX_JOB_ID_LEN: usize = 64;
 
+/// Canonical prefix for OpenScreenRec export job IDs used in `<stem>.<job_id>.partial.mp4`.
+pub const EXPORT_JOB_ID_PREFIX: &str = "osr_trim_";
+
 /// Half-open `[start_100ns, end_100ns)` trim interval expressed in Media Foundation
 /// 100-nanosecond ticks (`i64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1090,6 +1093,104 @@ pub fn plan_trim_paths(
     })
 }
 
+/// Returns `true` only when `filename` strictly matches OpenScreenRec's staging convention
+/// `<non_empty_stem>.osr_trim_<32_hex>.partial.mp4` (case-insensitive `.partial.mp4`).
+pub fn is_app_export_staging_filename(filename: &str) -> bool {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.contains(':')
+    {
+        return false;
+    }
+
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".partial.mp4") {
+        return false;
+    }
+
+    let before_partial = &filename[..filename.len() - ".partial.mp4".len()];
+    let Some((stem, job_id)) = before_partial.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || stem.ends_with('.') {
+        return false;
+    }
+    let Some(hex_part) = job_id.strip_prefix(EXPORT_JOB_ID_PREFIX) else {
+        return false;
+    };
+    hex_part.len() == 32
+        && hex_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        && validate_export_job_id(job_id).is_ok()
+}
+
+/// Safely remove stale OpenScreenRec export `.partial.mp4` staging files in `output_dir`.
+///
+/// - Only inspects regular files directly inside `output_dir`.
+/// - Never follows or deletes symlinks/junctions or files escaping `output_dir`.
+/// - Never deletes files matching `is_app_export_staging_filename` unless they match the
+///   OpenScreenRec job staging convention, and preserves any filename listed in
+///   `active_staging_filenames` (case-insensitive on Windows).
+/// - Idempotent and resilient to per-file deletion errors.
+pub fn cleanup_stale_partial_exports(
+    output_dir: &Path,
+    active_staging_filenames: &[&str],
+) -> AppResult<usize> {
+    let Ok(dir_meta) = fs::symlink_metadata(output_dir) else {
+        return Ok(0);
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Ok(0);
+    }
+
+    let Ok(canon_dir) = output_dir.canonicalize() else {
+        return Ok(0);
+    };
+    let Ok(entries) = fs::read_dir(&canon_dir) else {
+        return Ok(0);
+    };
+
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !is_app_export_staging_filename(name) {
+            continue;
+        }
+        if active_staging_filenames
+            .iter()
+            .any(|active| active.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+
+        let entry_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(canon_entry) = entry_path.canonicalize() else {
+            continue;
+        };
+        if canon_entry.parent() != Some(canon_dir.as_path()) {
+            continue;
+        }
+
+        if fs::remove_file(&canon_entry).is_ok() {
+            removed += 1;
+        }
+    }
+
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,6 +1489,71 @@ mod tests {
         assert_eq!(normal.file_size_bytes, valid_mp4.len() as u64);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_app_export_staging_filename_convention() {
+        let valid = "clip_trimmed.osr_trim_0123456789abcdef0123456789abcdef.partial.mp4";
+        assert!(is_app_export_staging_filename(valid));
+        assert!(is_app_export_staging_filename(
+            "clip (1).osr_trim_fedcba9876543210fedcba9876543210.PARTIAL.MP4"
+        ));
+
+        // Unrelated or malformed .partial.mp4 filenames must NOT match app cleanup convention
+        for invalid in [
+            "random.partial.mp4",
+            "clip.job1.partial.mp4",
+            ".osr_trim_0123456789abcdef0123456789abcdef.partial.mp4",
+            "clip..osr_trim_0123456789abcdef0123456789abcdef.partial.mp4",
+            "clip.osr_trim_SHORT.partial.mp4",
+            "clip.osr_trim_0123456789abcdef0123456789abcdeg.partial.mp4",
+            "sub/clip.osr_trim_0123456789abcdef0123456789abcdef.partial.mp4",
+            "clip_trimmed.mp4",
+        ] {
+            assert!(
+                !is_app_export_staging_filename(invalid),
+                "Should reject non-convention name {:?}",
+                invalid
+            );
+        }
+    }
+
+    #[test]
+    fn test_cleanup_stale_partial_exports_confinement_active_and_idempotence() {
+        let dir = make_temp_dir("cleanup_stale");
+        let outside_dir = make_temp_dir("cleanup_outside");
+        let outside_target = outside_dir.join("outside.osr_trim_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.partial.mp4");
+        fs::write(&outside_target, b"OUTSIDE").unwrap();
+
+        let active_name = "active_trimmed.osr_trim_11111111111111111111111111111111.partial.mp4";
+        let stale_name = "stale_trimmed.osr_trim_22222222222222222222222222222222.partial.mp4";
+        let foreign_partial = "user_other_tool.partial.mp4";
+        let real_mp4 = "recording_1.mp4";
+        let tricky_dir = dir.join("dir_named.osr_trim_33333333333333333333333333333333.partial.mp4");
+
+        fs::write(dir.join(active_name), b"ACTIVE_STAGING").unwrap();
+        fs::write(dir.join(stale_name), b"STALE_STAGING").unwrap();
+        fs::write(dir.join(foreign_partial), b"FOREIGN_PARTIAL").unwrap();
+        fs::write(dir.join(real_mp4), make_test_mp4_bytes(1000)).unwrap();
+        fs::create_dir_all(&tricky_dir).unwrap();
+
+        let upper_active = active_name.to_ascii_uppercase();
+        let first_removed = cleanup_stale_partial_exports(&dir, &[&upper_active]).unwrap();
+        assert_eq!(first_removed, 1);
+
+        assert!(!dir.join(stale_name).exists(), "Stale app staging file must be deleted");
+        assert!(dir.join(active_name).exists(), "Active staging file must be preserved");
+        assert!(dir.join(foreign_partial).exists(), "Non-app .partial.mp4 must not be deleted");
+        assert!(dir.join(real_mp4).exists(), "Real recording must not be deleted");
+        assert!(tricky_dir.is_dir(), "Directories must not be deleted");
+        assert!(outside_target.exists(), "Files outside output_dir must remain untouched");
+
+        // Second pass must be idempotent
+        let second_removed = cleanup_stale_partial_exports(&dir, &[&upper_active]).unwrap();
+        assert_eq!(second_removed, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside_dir);
     }
 
     #[test]
