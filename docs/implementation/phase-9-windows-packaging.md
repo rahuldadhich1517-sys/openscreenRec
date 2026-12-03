@@ -197,7 +197,7 @@ Design for `.github/workflows/release.yml` (triggered only by signed/annotated s
    - Assert PE imports contain no unexpected CRT/MinGW/FFmpeg/Node dependencies and PE subsystem = Windows GUI (`2`).
    - Package `OpenScreenRec-<version>-windows-x64-portable.zip`.
 5. **Installer Compilation (Inno Setup 7.1.1 x64)**:
-   - Install/locate `ISCC.exe` cleanly on `windows-latest` and compile `installer/openscreenrec.iss` -> `OpenScreenRec-<version>-windows-x64-setup.exe`.
+   - Download official `innosetup-7.1.1-x64.exe` from `https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe`, verify `Get-AuthenticodeSignature` (`Status = Valid`, signer `Pyrsys B.V.`), install in portable compiler mode (`/PORTABLE=1` into `$env:RUNNER_TEMP\InnoSetup-7.1.1-x64`), verify `ISCC.exe` `7.1.1*`, and compile `installer/openscreenrec.iss` -> `OpenScreenRec-<version>-windows-x64-setup.exe`.
 6. **Optional Authenticode Signing & Verification**:
    - Sign `openscreenrec.exe` (pre-staging/uninstaller) and `*-setup.exe` when signing secrets are configured; run `signtool verify /pa`.
    - Generate `SHA256SUMS.txt` and release build metadata (Rust version, Node version, target triple, commit SHA, artifact sizes).

@@ -333,8 +333,8 @@ if (-not $SkipInstaller) {
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE."
     }
-    if (-not (Test-Path $SetupPath)) {
-        throw "Expected installer output not found: $SetupPath"
+    if (-not (Test-Path $SetupPath) -or (Get-Item $SetupPath).Length -le 0) {
+        throw "Expected installer output missing or empty: $SetupPath"
     }
     $BuiltInstaller = $true
     Write-Host "[OK] Created installer: $SetupPath"

@@ -97,22 +97,59 @@ jobs:
       - name: Run Rust workspace tests (MSVC)
         run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
 
-      - name: Install pinned Inno Setup 7.1.1 x64
+      - name: Install pinned Inno Setup 7.1.1 x64 (official portable compiler)
         shell: pwsh
         run: |
-          winget install --id JRSoftware.InnoSetup --version 7.1.1 --exact --silent --accept-package-agreements --accept-source-agreements
-          $iscc = "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            $iscc = "C:\Program Files\Inno Setup 7\ISCC.exe"
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
+          $installerPath = Join-Path $env:RUNNER_TEMP "innosetup-7.1.1-x64.exe"
+          $portableDir = Join-Path $env:RUNNER_TEMP "InnoSetup-7.1.1-x64"
+
+          Write-Host "Downloading official Inno Setup 7.1.1 x64 from $url..."
+          Invoke-WebRequest -Uri $url -OutFile $installerPath -UseBasicParsing
+          if (-not (Test-Path $installerPath) -or (Get-Item $installerPath).Length -le 0) {
+            throw "Downloaded Inno Setup installer is missing or empty: $installerPath"
           }
+
+          $sha256 = (Get-FileHash -Algorithm SHA256 -Path $installerPath).Hash.ToLowerInvariant()
+          Write-Host "innosetup-7.1.1-x64.exe SHA-256: $sha256"
+
+          $sig = Get-AuthenticodeSignature -FilePath $installerPath
+          Write-Host "Authenticode Status: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne "Valid") {
+            throw "Authenticode signature verification failed for innosetup-7.1.1-x64.exe (Status=$($sig.Status))."
+          }
+          if ($sig.SignerCertificate.Subject -notmatch 'Pyrsys B\.V\.') {
+            throw "Unexpected Authenticode signer '$($sig.SignerCertificate.Subject)'; expected Pyrsys B.V."
+          }
+
+          if (Test-Path $portableDir) { Remove-Item $portableDir -Recurse -Force }
+          $proc = Start-Process -FilePath $installerPath -ArgumentList @(
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/PORTABLE=1",
+            "/DIR=`"$portableDir`""
+          ) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Inno Setup portable installation failed with exit code $($proc.ExitCode)."
+          }
+
+          $iscc = Join-Path $portableDir "ISCC.exe"
           if (-not (Test-Path $iscc)) {
-            throw "Inno Setup 7.1.1 ISCC.exe not found after installation."
+            throw "Inno Setup 7.1.1 ISCC.exe not found at expected path: $iscc"
           }
           $ver = (Get-Item $iscc).VersionInfo.ProductVersion
           if ($ver -notlike "7.1.1*") {
             throw "Expected Inno Setup 7.1.1*, found $ver"
           }
-          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $banner = (& $iscc 2>&1 | Select-Object -First 2) -join " "
+          Write-Host "ISCC banner: $banner"
+          if ($banner -notmatch '7\.1\.1') {
+            throw "ISCC.exe did not report version 7.1.1 in output: $banner"
+          }
+
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build MSVC static-CRT packages & SHA256SUMS.txt
         shell: pwsh
