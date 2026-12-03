@@ -40,12 +40,52 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Install Node.js
+      - name: Install Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: ui/package-lock.json
+
+      - name: Verify Node.js and npm capabilities
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          node --version
+          npm --version
+          node --experimental-strip-types -e "const ok: number = 1; if (ok !== 1) process.exit(1);"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installed Node.js does not support --experimental-strip-types (Node 22.6.0+ required)."
+          }
+
+      - name: Install FFmpeg and FFprobe (dev/test-only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $choco = Get-Command choco.exe -ErrorAction Stop
+          & $choco.Source install ffmpeg --version=9.0.2 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "Chocolatey failed to install ffmpeg 9.0.2 (exit $LASTEXITCODE)."
+          }
+
+          $chocoBin = if ($env:ChocolateyInstall) {
+            Join-Path $env:ChocolateyInstall "bin"
+          } else {
+            Join-Path $env:ProgramData "chocolatey\bin"
+          }
+          if (!(Test-Path $chocoBin)) {
+            throw "Chocolatey binary directory not found at $chocoBin."
+          }
+
+          $env:Path = "$chocoBin;$env:Path"
+          $chocoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $ffmpeg = Get-Command ffmpeg.exe -ErrorAction Stop
+          $ffprobe = Get-Command ffprobe.exe -ErrorAction Stop
+          & $ffmpeg.Source -version
+          if ($LASTEXITCODE -ne 0) { throw "FFmpeg verification failed." }
+          & $ffprobe.Source -version
+          if ($LASTEXITCODE -ne 0) { throw "FFprobe verification failed." }
 
       - name: Install UI dependencies, build, and test
         working-directory: ui
