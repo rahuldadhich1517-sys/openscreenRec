@@ -111,8 +111,12 @@ jobs:
             throw "Downloaded Inno Setup installer is missing or empty: $installerPath"
           }
 
-          $sha256 = (Get-FileHash -Algorithm SHA256 -Path $installerPath).Hash.ToLowerInvariant()
-          Write-Host "innosetup-7.1.1-x64.exe SHA-256: $sha256"
+          $expectedSha256 = "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $installerPath).Hash.ToLowerInvariant()
+          Write-Host "innosetup-7.1.1-x64.exe SHA-256: $actualSha256"
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "Inno Setup installer SHA-256 mismatch. Expected $expectedSha256, got $actualSha256."
+          }
 
           $sig = Get-AuthenticodeSignature -FilePath $installerPath
           Write-Host "Authenticode Status: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject)"
@@ -136,18 +140,18 @@ jobs:
           }
 
           $iscc = Join-Path $portableDir "ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            throw "Inno Setup 7.1.1 ISCC.exe not found at expected path: $iscc"
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            throw "Inno Setup ISCC.exe was not installed at expected path: $iscc"
           }
-          $ver = (Get-Item $iscc).VersionInfo.ProductVersion
-          if ($ver -notlike "7.1.1*") {
-            throw "Expected Inno Setup 7.1.1*, found $ver"
+
+          $issPath = Join-Path $env:GITHUB_WORKSPACE "installer/openscreenrec.iss"
+          $preflightOutput = & $iscc --preprocess "$issPath" 2>&1
+          $preflightExitCode = $LASTEXITCODE
+          $preflightOutput | ForEach-Object { Write-Host $_ }
+          if ($preflightExitCode -ne 0) {
+            throw "Inno Setup compiler version preflight failed. Expected exactly 7.1.1.0."
           }
-          $banner = (& $iscc 2>&1 | Select-Object -First 2) -join " "
-          Write-Host "ISCC banner: $banner"
-          if ($banner -notmatch '7\.1\.1') {
-            throw "ISCC.exe did not report version 7.1.1 in output: $banner"
-          }
+          Write-Host "Verified Inno Setup compiler version through ISPP VER guard: 7.1.1.0"
 
           "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 

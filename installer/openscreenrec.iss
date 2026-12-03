@@ -1,3 +1,7 @@
+#if VER != EncodeVer(7, 1, 1, 0)
+  #error OpenScreenRec packaging requires Inno Setup 7.1.1.0 exactly.
+#endif
+
 ; OpenScreenRec Windows x64 Installer Script
 ; Target Compiler: Inno Setup 7.1.1 x64 (pinned)
 ; Initial Release Status: Unsigned (no SignTool / SignedUninstaller configured)

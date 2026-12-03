@@ -323,12 +323,12 @@ if (-not $SkipInstaller) {
         throw "Pinned Inno Setup 7.1.1 x64 compiler (ISCC.exe) not found. Install Inno Setup 7.1.1 or pass -SkipInstaller for ZIP-only staging verification."
     }
 
-    $isccVer = (Get-Item $IsccPath).VersionInfo.ProductVersion
-    if ($isccVer -notlike "7.1.1*") {
-        throw "Inno Setup compiler version mismatch: found '$isccVer' at $IsccPath, expected pinned 7.1.1.*"
+    $null = & $IsccPath --preprocess $IssPath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Inno Setup compiler version preflight failed at $IsccPath (expected exact ISPP VER 7.1.1.0)."
     }
 
-    Write-Host "[InnoSetup] Compiling $IssPath with ISCC $isccVer..."
+    Write-Host "[InnoSetup] Compiling $IssPath with verified ISCC 7.1.1.0..."
     & $IsccPath "/DMySourceDir=$StagingRoot" "/DMyAppVersion=$Version" "/O$OutputDir" $IssPath
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE."
