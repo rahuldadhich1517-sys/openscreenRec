@@ -1,6 +1,6 @@
 [package]
 name = "screenrec-desktop-shell"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -8,7 +8,7 @@ screenrec-core = { path = "../core" }
 screenrec-display = { path = "../display" }
 screenrec-encoder = { path = "../encoder" }
 screenrec-capture = { path = "../capture" }
-windows-sys = { workspace = true, features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Memory"] }
+windows-sys = { workspace = true, features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory"] }
 windows = { workspace = true, features = ["Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_Com"] }
 thiserror = { workspace = true }
 crossbeam-channel = { workspace = true }

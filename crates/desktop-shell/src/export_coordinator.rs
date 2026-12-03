@@ -986,12 +986,14 @@ impl ExportJobCoordinator {
     }
 
     /// Graceful shutdown helper: signals cooperative cancellation on any active worker and joins it
-    /// so all Media Foundation handles close before process exit without racing file deletion.
-    pub fn shutdown_and_wait(&self, timeout: Duration) {
+    /// within `timeout` so all Media Foundation handles close before process exit without racing file deletion.
+    /// Returns `true` if all active export work finished cleanly, `false` if a worker stayed stalled past `timeout`.
+    pub fn shutdown_and_wait(&self, timeout: Duration) -> bool {
         let cancel_flag = {
             let inner = self.inner.lock().unwrap();
             inner.active_job.as_ref().map(|j| Arc::clone(&j.cancel_flag))
         };
+        let mut finished = true;
         if let Some(flag) = cancel_flag {
             flag.store(true, Ordering::Release);
             let deadline = Instant::now() + timeout;
@@ -1007,11 +1009,15 @@ impl ExportJobCoordinator {
                     .unwrap();
                 inner = guard;
             }
+            finished = inner.active_job.is_none();
         }
 
-        if let Some(handle) = self.worker_handle.lock().unwrap().take() {
-            let _ = handle.join();
+        if finished {
+            if let Some(handle) = self.worker_handle.lock().unwrap().take() {
+                let _ = handle.join();
+            }
         }
+        finished
     }
 
     fn update_from_progress(&self, job_id: &str, update: TrimProgressUpdate) {
@@ -1975,7 +1981,7 @@ mod tests {
         assert!(coord.is_source_locked("clip.mp4"));
         assert!(staging_path.exists());
         // Shutdown timeout also must not delete open staging while worker stays blocked
-        coord.shutdown_and_wait(Duration::from_millis(40));
+        assert!(!coord.shutdown_and_wait(Duration::from_millis(40)));
         assert!(staging_path.exists());
         assert!(coord.is_source_locked("clip.mp4"));
 

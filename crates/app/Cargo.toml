@@ -1,6 +1,6 @@
 [package]
 name = "openscreenrec"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -14,5 +14,5 @@ screenrec-encoder = { path = "../encoder" }
 screenrec-audio = { path = "../audio" }
 windows = { workspace = true }
 crossbeam-channel = { workspace = true }
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 serde_json = { workspace = true }

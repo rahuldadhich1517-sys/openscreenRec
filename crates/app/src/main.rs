@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod recording;
 mod clock_audit;
 
@@ -6,11 +8,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::select;
 use screenrec_capture::CaptureTarget;
-use screenrec_core::config::{AppConfig, VideoConfig};
+use screenrec_core::config::{AppConfig, ConfigLoadReport, VideoConfig};
 use screenrec_core::state::{RecordingAction, RecordingState, StateMachine};
 use screenrec_desktop_shell::{
-    AdmissionConflict, DesktopShell, RecordingAdmissionGuard, SettingsPayload, SettingsWindow,
-    ShellAction,
+    notify_existing_instance, AdmissionConflict, DesktopShell, RecordingAdmissionGuard,
+    SettingsPayload, SettingsWindow, ShellAction, SingleInstanceGuard, SingleInstanceOutcome,
 };
 use screenrec_display::DisplayManager;
 use screenrec_encoder::{enumerate_h264_encoders, Mp4VideoEncoder, VideoEncoderConfig, AudioEncoderConfig};
@@ -143,7 +145,111 @@ fn print_boundary_report(stats: &RecordingStats) {
     println!("  AAC Padded Frames:           {} frames", stats.audio_aac_padded_frames);
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn is_cli_invocation(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| {
+        a.starts_with("--test-")
+            || a.starts_with("--bench")
+            || matches!(
+                a.as_str(),
+                "--inspect-encoder" | "--measure-audio-clock" | "--help" | "-h" | "--version" | "-V"
+            )
+    })
+}
+
+fn attach_or_alloc_console_for_cli() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS,
+        STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    unsafe {
+        let out_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        let has_valid_stdout = out_handle != 0
+            && out_handle != INVALID_HANDLE_VALUE
+            && GetFileType(out_handle) != FILE_TYPE_UNKNOWN;
+        if has_valid_stdout {
+            return;
+        }
+
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            let _ = AllocConsole();
+        }
+
+        // Ensure Win32 standard output/error handles are bound before Rust initializes stdout/stderr.
+        if let Ok(conout) = std::fs::OpenOptions::new().read(true).write(true).open("CONOUT$") {
+            let h_conout = conout.into_raw_handle() as isize;
+            let cur_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            if cur_out == 0 || cur_out == INVALID_HANDLE_VALUE {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, h_conout);
+            }
+            let cur_err = GetStdHandle(STD_ERROR_HANDLE);
+            if cur_err == 0 || cur_err == INVALID_HANDLE_VALUE {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, h_conout);
+            }
+        }
+    }
+}
+
+fn show_startup_error_dialog(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let title: Vec<u16> = "OpenScreenRec — Startup Error\0".encode_utf16().collect();
+    let body: Vec<u16> = format!("{}\0", message).encode_utf16().collect();
+    unsafe {
+        MessageBoxW(0, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let cli_mode = is_cli_invocation(&args);
+    if cli_mode {
+        attach_or_alloc_console_for_cli();
+    }
+
+    if let Err(e) = screenrec_core::init_file_logging(cli_mode || cfg!(debug_assertions)) {
+        eprintln!("[Warning] {}", e);
+    }
+
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("panic");
+        screenrec_core::log_error("Panic", &format!("Unhandled panic at {}: {}", loc, payload));
+    }));
+
+    screenrec_core::log_info(
+        "Startup",
+        &format!(
+            "OpenScreenRec v{} starting (cli_mode={})",
+            env!("CARGO_PKG_VERSION"),
+            cli_mode
+        ),
+    );
+
+    match run_app(&args, cli_mode) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            let msg = format!("{}", e);
+            screenrec_core::log_error("Startup", &msg);
+            if !cli_mode {
+                show_startup_error_dialog(&msg);
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_app(args: &[String], _cli_mode: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Initialize COM MTA on main thread for WinRT and Media Foundation
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
@@ -152,7 +258,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("OpenScreenRec {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("OpenScreenRec {} — Clean-Room Open-Source Screen Recorder", env!("CARGO_PKG_VERSION"));
+        println!("Run without arguments to start the system tray & floating toolbar.");
+        println!("CLI diagnostics: --inspect-encoder, --test-record <secs>, --test-av-record <secs>, --test-lifecycle, ...");
+        return Ok(());
+    }
 
     // 0. Encoder Inspection CLI mode
     if args.iter().any(|a| a == "--inspect-encoder") {
@@ -332,11 +447,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("===========================================================");
-    println!(" OpenScreenRec v0.1.0 - Clean-Room Open-Source Recorder   ");
+    println!(" OpenScreenRec v{} - Clean-Room Open-Source Recorder   ", env!("CARGO_PKG_VERSION"));
     println!("===========================================================");
 
     // 1. Load or initialize configuration from %APPDATA%\OpenScreenRec\config.json
-    let mut config = AppConfig::load();
+    let config = AppConfig::load();
     println!("[Config] Hotkeys: Record = {}, Pause = {}", config.hotkeys.record_toggle, config.hotkeys.pause_resume);
     println!("[Config] Video: {} FPS, Profile = {:?}", config.video.framerate, config.video.quality_preset);
     println!("[Config] Output Directory: {:?}", config.output_directory);
@@ -824,7 +939,97 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // 4. Register global hotkeys
+    // 4. Enforce single instance for GUI desktop session (after CLI/test modes above)
+    let _single_instance_guard = match SingleInstanceGuard::acquire() {
+        Ok(SingleInstanceOutcome::Acquired(guard)) => {
+            screenrec_core::log_info("SingleInstance", "Acquired session single-instance mutex");
+            guard
+        }
+        Ok(SingleInstanceOutcome::AlreadyRunning) => {
+            screenrec_core::log_info(
+                "SingleInstance",
+                "Another OpenScreenRec instance is already running; notifying existing instance and exiting",
+            );
+            if !notify_existing_instance() {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    MessageBoxW, MB_ICONINFORMATION, MB_OK,
+                };
+                let title: Vec<u16> = "OpenScreenRec\0".encode_utf16().collect();
+                let body: Vec<u16> =
+                    "OpenScreenRec is already running in the system tray.\0"
+                        .encode_utf16()
+                        .collect();
+                unsafe {
+                    MessageBoxW(0, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                }
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            screenrec_core::log_error(
+                "SingleInstance",
+                &format!("Failed to acquire single-instance mutex: {}", e),
+            );
+            return Err(
+                "OpenScreenRec could not verify single-instance ownership. Please restart Windows or check your user session permissions.".into(),
+            );
+        }
+    };
+
+    // 4a. Preflight Media Foundation availability (e.g., Windows N/KN editions lacking Media Feature Pack)
+    if let Err(e) = screenrec_encoder::MediaFoundationContext::init() {
+        screenrec_core::log_error(
+            "MediaFoundation",
+            &format!("Media Foundation preflight failed: {}", e),
+        );
+        return Err(
+            "Windows Media Foundation is required to record and encode video, but it is not available on this system.\n\nIf you are using Windows 10/11 N or KN edition, install the Windows Media Feature Pack under Settings > System > Optional features."
+                .into(),
+        );
+    }
+
+    // 4b. Reload configuration with schema migration & corruption diagnostics
+    let (mut config, config_report) = AppConfig::load_with_report();
+    match config_report {
+        ConfigLoadReport::CreatedDefault => {
+            screenrec_core::log_info("Config", "Initialized default configuration (schema v1)");
+        }
+        ConfigLoadReport::Current => {
+            screenrec_core::log_info("Config", "Loaded configuration (schema v1)");
+        }
+        ConfigLoadReport::Migrated {
+            from_version,
+            to_version,
+        } => {
+            screenrec_core::log_info(
+                "Config",
+                &format!(
+                    "Migrated configuration schema v{} -> v{} cleanly",
+                    from_version, to_version
+                ),
+            );
+        }
+        ConfigLoadReport::FutureVersionPreserved { found_version } => {
+            screenrec_core::log_warn(
+                "Config",
+                &format!(
+                    "Detected newer config schema v{}; preserving file on disk untouched and using defaults in memory",
+                    found_version
+                ),
+            );
+        }
+        ConfigLoadReport::RecoveredFromCorrupt { backup_path, error } => {
+            screenrec_core::log_error(
+                "Config",
+                &format!(
+                    "Configuration file was corrupted ({}); backed up to {:?} and loaded defaults",
+                    error, backup_path
+                ),
+            );
+        }
+    }
+
+    // 4c. Register global hotkeys
     let bindings = vec![
         HotkeyBinding::parse(HOTKEY_ID_RECORD_TOGGLE, &config.hotkeys.record_toggle)?,
         HotkeyBinding::parse(HOTKEY_ID_PAUSE_RESUME, &config.hotkeys.pause_resume)?,
@@ -933,9 +1138,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         ShellAction::Exit => {
-                            println!("[ShellAction] Clean exit requested");
+                            screenrec_core::log_info("Shutdown", "Clean exit requested from Shell");
                             camera_coordinator.stop_preview(Some("app_shutdown"));
-                            settings_window.close();
                             break;
                         }
                     }
@@ -950,17 +1154,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Stop active preview, recording, or export cleanly before shutdown
+    // Stop active preview, recording, or export cleanly before releasing single-instance mutex
+    screenrec_core::log_info("Shutdown", "Stopping active preview, recording, and services");
     camera_coordinator.stop_preview(Some("app_shutdown"));
     if let Some(rec) = active_recording.take() {
-        let _ = rec.stop();
+        if let Err(e) = rec.stop() {
+            screenrec_core::log_error(
+                "Shutdown",
+                &format!("Failed to finalize active recording during shutdown: {}", e),
+            );
+        }
     }
     if let Some(guard) = active_recording_guard.take() {
         guard.release();
     }
-    settings_window.shutdown();
+    desktop_shell.stop();
+    let clean_export_shutdown = settings_window.shutdown();
+    if !clean_export_shutdown {
+        screenrec_core::log_warn(
+            "Shutdown",
+            "Export worker exceeded shutdown bound; staging files preserved for next-startup recovery",
+        );
+    }
+    drop(hotkey_manager);
+    drop(desktop_shell);
+    drop(_single_instance_guard);
 
-    println!("[Shutdown] OpenScreenRec exited cleanly.");
+    screenrec_core::log_info("Shutdown", "OpenScreenRec exited cleanly and released single-instance mutex");
     Ok(())
 }
 

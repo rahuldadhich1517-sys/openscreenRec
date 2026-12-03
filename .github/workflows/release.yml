@@ -1,0 +1,193 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (SemVer without v prefix, e.g. 0.2.0)'
+        required: true
+        default: '0.2.0'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $v = "${{ github.ref_name }}".TrimStart('v')
+          } else {
+            $v = "${{ inputs.version }}"
+          }
+          if ($v -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid release version '$v'. Expected MAJOR.MINOR.PATCH."
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies, build, and test
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Run Rust workspace tests (MSVC)
+        run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
+
+      - name: Install pinned Inno Setup 7.1.1 x64
+        shell: pwsh
+        run: |
+          winget install --id JRSoftware.InnoSetup --version 7.1.1 --exact --silent --accept-package-agreements --accept-source-agreements
+          $iscc = "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = "C:\Program Files\Inno Setup 7\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup 7.1.1 ISCC.exe not found after installation."
+          }
+          $ver = (Get-Item $iscc).VersionInfo.ProductVersion
+          if ($ver -notlike "7.1.1*") {
+            throw "Expected Inno Setup 7.1.1*, found $ver"
+          }
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build MSVC static-CRT packages & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $distDir = Join-Path $env:RUNNER_TEMP "release-dist"
+          & .\scripts\package-windows.ps1 `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -OutputDir $distDir `
+            -IsccPath $env:ISCC_PATH
+          "DIST_DIR=$distDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Verify Portable ZIP parity & space-path execution
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $zip = Join-Path $env:DIST_DIR "OpenScreenRec-$v-windows-x64-portable.zip"
+          $stagingExe = Join-Path $env:DIST_DIR "staging\OpenScreenRec\openscreenrec.exe"
+          $extract = Join-Path $env:RUNNER_TEMP "zip verify space"
+          if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $zipExe = Join-Path $extract "OpenScreenRec\openscreenrec.exe"
+          if ((Get-FileHash $stagingExe -Algorithm SHA256).Hash -ne (Get-FileHash $zipExe -Algorithm SHA256).Hash) {
+            throw "Portable ZIP executable hash differs from staging!"
+          }
+          $out = & $zipExe --version | Out-String
+          if ($out -notmatch [regex]::Escape("OpenScreenRec $v")) {
+            throw "Unexpected --version output from ZIP exe: $out"
+          }
+          Remove-Item $extract -Recurse -Force
+
+      - name: Clean-runner Inno Setup install, upgrade & uninstall smoke test
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $setup = Join-Path $env:DIST_DIR "OpenScreenRec-$v-windows-x64-setup.exe"
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\OpenScreenRec"
+          $arpKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{9F2CA7D8-7A19-4964-9673-775455A9D847}_is1"
+          $startShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\OpenScreenRec\OpenScreenRec.lnk"
+          $desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) "OpenScreenRec.lnk"
+
+          # 1. Fresh per-user silent install
+          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/CURRENTUSER","/SUPPRESSMSGBOXES" -Wait
+          if (-not (Test-Path (Join-Path $installDir "openscreenrec.exe"))) { throw "Missing installed openscreenrec.exe" }
+          if (-not (Test-Path (Join-Path $installDir "ui\dist\index.html"))) { throw "Missing installed ui/dist/index.html" }
+          if (-not (Test-Path $startShortcut)) { throw "Missing Start Menu shortcut" }
+          if (Test-Path $desktopShortcut) { throw "Desktop shortcut must be unchecked by default" }
+          if (-not (Test-Path $arpKey)) { throw "Missing ARP uninstall registry entry" }
+
+          # 2. Seed simulated user config & recording, then test upgrade/reinstall
+          $cfgDir = Join-Path $env:APPDATA "OpenScreenRec"
+          $recDir = Join-Path $env:USERPROFILE "Videos\OpenScreenRec"
+          New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $recDir -Force | Out-Null
+          Set-Content -Path (Join-Path $cfgDir "config.json") -Value '{"schema_version":99}'
+          Set-Content -Path (Join-Path $recDir "keep_me.mp4") -Value 'SIMULATED_MP4'
+
+          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/CURRENTUSER","/SUPPRESSMSGBOXES" -Wait
+          if ((Get-Content (Join-Path $cfgDir "config.json") -Raw) -notmatch '"schema_version":99') {
+            throw "Upgrade overwrote user config!"
+          }
+          if (-not (Test-Path (Join-Path $recDir "keep_me.mp4"))) {
+            throw "Upgrade deleted user recording!"
+          }
+
+          # 3. Silent uninstall must preserve config & recordings while removing app & shortcuts
+          $uninstaller = (Get-ItemProperty $arpKey).UninstallString.Trim('"')
+          Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait
+          if (Test-Path (Join-Path $installDir "openscreenrec.exe")) { throw "Uninstaller left openscreenrec.exe behind" }
+          if (Test-Path $startShortcut) { throw "Uninstaller left Start Menu shortcut behind" }
+          if (-not (Test-Path (Join-Path $cfgDir "config.json"))) { throw "Default uninstall deleted config.json!" }
+          if (-not (Test-Path (Join-Path $recDir "keep_me.mp4"))) { throw "Uninstall deleted user recording!" }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openscreenrec-windows-x64-${{ steps.ver.outputs.version }}
+          path: |
+            ${{ env.DIST_DIR }}\OpenScreenRec-*-windows-x64-setup.exe
+            ${{ env.DIST_DIR }}\OpenScreenRec-*-windows-x64-portable.zip
+            ${{ env.DIST_DIR }}\SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-draft-release:
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve tag version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Download verified artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: openscreenrec-windows-x64-${{ steps.ver.outputs.version }}
+          path: release-assets
+
+      - name: Create Draft GitHub Release (unsigned)
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: false
+          files: |
+            release-assets\OpenScreenRec-*-windows-x64-setup.exe
+            release-assets\OpenScreenRec-*-windows-x64-portable.zip
+            release-assets\SHA256SUMS.txt
+          body: |
+            ## OpenScreenRec v${{ steps.ver.outputs.version }} (Windows x64 — Unsigned)
+
+            - **Primary Target:** Windows 11 x64
+            - **Compatibility Target:** Windows 10 22H2 x64 (Build 19045+; note that Windows 10 22H2 standard editions reached Microsoft end of support on October 14, 2025)
+            - **Signing Status:** Unsigned initial release (`More info` -> `Run anyway` in SmartScreen). Verify file integrity with `SHA256SUMS.txt` (`Get-FileHash -Algorithm SHA256`).

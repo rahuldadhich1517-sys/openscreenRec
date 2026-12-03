@@ -1,8 +1,13 @@
 # OpenScreenRec — Phase 9 Architecture & Planning
 ## Windows Packaging, Installation & Distribution
 
-**Status:** Design & Planning Complete (Awaiting Architecture Review; No Production Code Modified)  
-**Target Platform:** Windows 10 (64-bit) & Windows 11 (64-bit), `x86_64`  
+**Status:** Steps 9.1–9.4 Implemented (Pending CI & Clean-VM Acceptance — See [phase-9-final-acceptance.md](./phase-9-final-acceptance.md))  
+**Target Platform:** Windows 11 x64 (Primary) & Windows 10 22H2 x64 (Compatibility Target)  
+**Application Version:** `0.2.0`  
+**Publisher Display Name:** `OpenScreenRec Project`  
+**Permanent AppId GUID:** `{9F2CA7D8-7A19-4964-9673-775455A9D847}` (Inno Setup `AppId={{9F2CA7D8-7A19-4964-9673-775455A9D847}}`; committed once, never regenerated during builds)  
+**Release Signing:** Unsigned for initial release (documented SmartScreen notice + `SHA256SUMS.txt`)  
+**Installer Technology:** Inno Setup 7.1.1 x64 (installer implementation deferred to Step 9.3)  
 **License:** MIT License ([LICENSE](../../LICENSE))  
 
 ---
@@ -61,7 +66,7 @@ Inspecting the `x86_64` PE import table of `openscreenrec.exe` confirms zero thi
 
 ## 3. Recommended Packaging Technology & Rationale
 
-**Primary Recommendation:** **Inno Setup 6 (`iscc.exe`)** generating `OpenScreenRec-<version>-windows-x64-setup.exe`, paired with a **Portable Archive** (`OpenScreenRec-<version>-windows-x64-portable.zip`) built from the exact same verified staging directory.
+**Primary Recommendation:** **Inno Setup 7.1.1 x64 (`iscc.exe`)** generating `OpenScreenRec-<version>-windows-x64-setup.exe`, paired with a **No-Installer ZIP Distribution** (`OpenScreenRec-<version>-windows-x64-portable.zip`) built from the exact same verified staging directory. Note: the ZIP is a **no-installer distribution**, not a fully self-contained USB-style portable mode (it still stores config in `%APPDATA%\OpenScreenRec`, logs/Edge profile in `%LOCALAPPDATA%\OpenScreenRec`, and recordings in `%USERPROFILE%\Videos\OpenScreenRec`).
 
 ### Why Inno Setup Fits OpenScreenRec Best
 1. **Matches Win32 Tray + Loopback + Edge App Mode Without Virtualization Friction**: OpenScreenRec already uses standard `%APPDATA%\OpenScreenRec\config.json`, arbitrary user-selectable `output_directory` via `IFileOpenDialog`, Windows tray/global hotkeys, `explorer.exe /select`, and external `msedge.exe --app=...` windows. Inno Setup installs a clean Win32 desktop app without MSIX containerization barriers.
@@ -111,12 +116,12 @@ OpenScreenRec/                      ({app} install root)
 | :--- | :--- | :--- | :--- |
 | **Application Binaries & `ui/dist`** | `%LOCALAPPDATA%\Programs\OpenScreenRec\` | `C:\Program Files\OpenScreenRec\` | Managed & replaced by installer/uninstaller |
 | **Start Menu Shortcut** | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\OpenScreenRec\OpenScreenRec.lnk` | `%ProgramData%\Microsoft\Windows\Start Menu\Programs\OpenScreenRec\OpenScreenRec.lnk` | Created with `WorkingDirectory = {app}`; removed on uninstall |
-| **Desktop Shortcut** | `%USERPROFILE%\Desktop\OpenScreenRec.lnk` | `%PUBLIC%\Desktop\OpenScreenRec.lnk` | Optional task checkbox (unchecked or checked per UX standard, never forced on upgrades unless requested); removed on uninstall |
+| **Desktop Shortcut** | `%USERPROFILE%\Desktop\OpenScreenRec.lnk` | `%PUBLIC%\Desktop\OpenScreenRec.lnk` | Optional task checkbox (**unchecked by default**, never forced on upgrades unless requested); removed on uninstall |
 | **Application Config** | `%APPDATA%\OpenScreenRec\config.json` | `%APPDATA%\OpenScreenRec\config.json` (per-user always!) | **Preserved across all upgrades; preserved on uninstall by default** |
 | **App Diagnostics Logs & Edge Cache** | `%LOCALAPPDATA%\OpenScreenRec\logs\openscreenrec.log`<br>`%LOCALAPPDATA%\OpenScreenRec\edge-profile\` | `%LOCALAPPDATA%\OpenScreenRec\...` (per-user) | App-managed diagnostic/browser cache; safe to clean on user-confirmed full removal |
 | **User Recordings & Trimmed Exports** | `%USERPROFILE%\Videos\OpenScreenRec\` (or user's configured `output_directory`) | Same (per-user) | **User personal content — NEVER deleted by installer or uninstaller** |
 | **User Screenshots** | `<output_directory>\Screenshots\` (or configured `screenshot.save_directory`) | Same (per-user) | **User personal content — NEVER deleted by installer or uninstaller** |
-| **Registry ARP Metadata** | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{<APP-GUID>}_is1` | `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\{<APP-GUID>}_is1` | Publisher, `DisplayVersion`, `InstallLocation`, `DisplayIcon`, `UninstallString`, `URLInfoAbout` |
+| **Registry ARP Metadata** | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{9F2CA7D8-7A19-4964-9673-775455A9D847}_is1` | `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\{9F2CA7D8-7A19-4964-9673-775455A9D847}_is1` | Publisher (`OpenScreenRec Project`), `DisplayVersion` (`0.2.0`), `InstallLocation`, `DisplayIcon`, `UninstallString`, `URLInfoAbout` |
 
 ### Startup, First-Launch & Uninstall Workflow
 1. **Installer Completion**: Offers an optional `[Run]` checkbox `"Launch OpenScreenRec"` (`nowait postinstall skipifsilent`).
@@ -136,11 +141,11 @@ OpenScreenRec/                      ({app} install root)
 
 ## 6. Upgrade, Versioning & Migration Policy
 
-- **Semantic Versioning (`MAJOR.MINOR.PATCH`)**: Workspace & UI start aligned at `0.1.0` -> first public distributable target `0.2.0` (or `1.0.0` at GA), driven from one canonical version source in `Cargo.toml` (`workspace.package.version` / `crates/app/Cargo.toml`) synchronized with `ui/package.json` and Windows PE `FileVersion` (`MAJOR.MINOR.PATCH.0` numeric + SemVer string).
-- **Installer Version & `AppId`**: Inno Setup uses a fixed permanent `AppId` GUID (`{{...}}`) so v0.3.0 upgrades v0.2.0 in place without creating duplicate entries in Windows *Installed Apps*. `VersionInfoVersion` and `AppVersion` match the release tag.
+- **Semantic Versioning (`MAJOR.MINOR.PATCH`)**: Workspace & UI aligned at `0.2.0` for the first public distributable target, driven from canonical `0.2.0` metadata in `Cargo.toml` (`crates/*/Cargo.toml`) synchronized with `ui/package.json` and Windows PE `FileVersion` (`0.2.0.0` numeric + `0.2.0` SemVer string).
+- **Installer Version & `AppId`**: Inno Setup uses the fixed permanent `AppId` GUID (`{{9F2CA7D8-7A19-4964-9673-775455A9D847}}`) so future upgrades replace `0.2.0` in place without creating duplicate entries in Windows *Installed Apps*. `VersionInfoVersion` and `AppVersion` match the release tag.
 - **Configuration Forward & Backward Compatibility**:
   - `AppConfig` already deserializes older JSON cleanly via `#[serde(default = ...)]` on fields added across Phases 5–8 (`quality_preset`, `resolution_preset`, `encoder_mode`, `screenshot`, `webcam`).
-  - **Planned Improvement**: Add an optional `schema_version: u32` field (defaulting cleanly via serde for legacy files) before breaking any future key names, preserving unknown user paths (`output_directory`, `microphone_device_id`, `playback_device_id`) and writing atomically via temporary file rename.
+  - **Schema Migration & Future Preservation (`schema_version = 1`)**: Unversioned configs (`0`) migrate to `1` atomically while preserving all user settings and paths; **unsupported future configuration schemas (`schema_version > 1`) must never be overwritten by an older application**.
 - **Upgrade & Rollback**:
   - Automatic self-updating is **out of scope for v1** (no strong need over standard GitHub Releases downloads, and avoids shipping an unrequested background updater daemon/network surface).
   - Manual downgrade/rollback works safely because `config.json` keeps backward-compatible serde defaults and recordings in `Videos\OpenScreenRec` use standard MP4/PNG formats untouched by installers.
@@ -152,7 +157,7 @@ OpenScreenRec/                      ({app} install root)
 
 | Requirement | Minimum Baseline | How Provided | Notes / Failure Behavior |
 | :--- | :--- | :--- | :--- |
-| **Operating System** | Windows 10 (64-bit, Version 1903 / Build 18362+) or Windows 11 (64-bit) | End-user OS | Required for `Windows.Graphics.Capture` (`CreateForMonitor`) and modern Media Foundation / DXGI APIs; installer sets `MinVersion=10.0.18362`, `ArchitecturesAllowed=x64compatible`, `ArchitecturesInstallIn64BitMode=x64compatible`. |
+| **Operating System** | Windows 11 x64 (Primary) & Windows 10 22H2 x64, Build 19045+ (Compatibility Target) | End-user OS | Required for `Windows.Graphics.Capture` and modern Media Foundation / DXGI APIs; installer sets `MinVersion=10.0.19045`, `ArchitecturesAllowed=x64compatible`, `ArchitecturesInstallIn64BitMode=x64compatible`. **Note:** Windows 10 22H2 standard editions reached Microsoft end of support on October 14, 2025; application compatibility does not mean Microsoft security support. |
 | **Media Foundation (MF)** | Desktop Windows Media Pack (`mf.dll`, `mfplat.dll`, `mfreadwrite.dll`) | Inbox on Home / Pro / Enterprise | **Windows 10/11 N / KN Editions** omit the Media Feature Pack; clean-machine documentation & startup/installer preflight should advise installing Windows Media Feature Pack (`DISM / Optional Features`) if `MFStartup` fails. |
 | **Direct3D 11 / DXGI** | WDDM driver with Direct3D 11 + `d3dcompiler_47.dll` | Inbox on Windows 10/11 + GPU driver | Hardware H.264 acceleration uses vendor MFTs (Intel QSV proven); software H.264 MFT fallback handles VMs/headless/non-QSV adapters where supported. |
 | **Microsoft Edge** | Edge (Chromium) `msedge.exe` | Inbox on updated Windows 10 & Windows 11 | Used for App Mode Settings, Library, and `VideoEditorModal` `<video>` MP4 playback (`H.264 + AAC`). Falls back to system default browser if absent. |
@@ -191,7 +196,7 @@ Design for `.github/workflows/release.yml` (triggered only by signed/annotated s
    - Copy `target/release/openscreenrec.exe`, `ui/dist/`, `LICENSE`, and user `README.txt` cleanly into staging directory.
    - Assert PE imports contain no unexpected CRT/MinGW/FFmpeg/Node dependencies and PE subsystem = Windows GUI (`2`).
    - Package `OpenScreenRec-<version>-windows-x64-portable.zip`.
-5. **Installer Compilation (Inno Setup 6)**:
+5. **Installer Compilation (Inno Setup 7.1.1 x64)**:
    - Install/locate `ISCC.exe` cleanly on `windows-latest` and compile `installer/openscreenrec.iss` -> `OpenScreenRec-<version>-windows-x64-setup.exe`.
 6. **Optional Authenticode Signing & Verification**:
    - Sign `openscreenrec.exe` (pre-staging/uninstaller) and `*-setup.exe` when signing secrets are configured; run `signtool verify /pa`.
@@ -239,11 +244,144 @@ Execute manually/semi-automatically on a **fresh Windows 10/11 VM or clean non-d
 
 Each implementation sub-step below stays strictly scoped and testable:
 
-1. **Step 9.1 — Windows Application Metadata, Icon, Manifest & GUI Subsystem**:
-   - Add application `.ico`, `.manifest` (`PerMonitorV2`), `build.rs` version/resource embedding, `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` (preserving `--test-*` console attachment when invoked from a terminal), and replace `IDI_APPLICATION` in `DesktopShell`.
-2. **Step 9.2 — Single-Instance Mutex, Graceful Upgrade Close, File Logging & Edge Profile Hardening**:
-   - Add `Local\OpenScreenRecSingleInstance` + clean exit handling, rotating file logger in `%LOCALAPPDATA%\OpenScreenRec\logs`, `%LOCALAPPDATA%\OpenScreenRec\edge-profile`, `schema_version` compatibility guard in `AppConfig`, and clear error UX if Media Foundation initialization or browser fallback fails.
-3. **Step 9.3 — Staging Script & Inno Setup Installer (`installer/openscreenrec.iss`)**:
-   - Add reproducible build/staging script, Inno Setup script (per-user default + optional `/ALLUSERS`, `AppMutex`, `CloseApplications`, uninstall data-preservation rules), and Portable ZIP target.
-4. **Step 9.4 — CI/CD Release Workflow & Clean-Machine Verification**:
-   - Add `.github/workflows/release.yml` (tag/dispatch gated, `+crt-static` MSVC build, conditional Authenticode signing + `signtool verify`, silent install/upgrade/uninstall smoke test, `SHA256SUMS.txt`) and execute clean Windows VM acceptance checklist before tagging the first release.
+1. **Step 9.1 — Windows Application Metadata, Icon, Manifest & GUI Subsystem** *(Complete)*:
+   - Added application `.ico`, `.manifest` (`PerMonitorV2`), `.rc`, pure-Rust COFF `.rsrc` `build.rs` resource embedding, `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` with `--test-*`/`--bench*`/`--inspect-encoder` console attachment, GUI startup/UI error dialogs, and embedded tray icon loading in `DesktopShell`.
+2. **Step 9.2 — Single-Instance Mutex, Graceful Upgrade Close, File Logging & Edge Profile Hardening** *(Complete)*:
+   - Implemented `Local\OpenScreenRecSingleInstance` mutex + `WM_OSR_ACTIVATE_EXISTING` tray balloon notification, bounded `ExportJobCoordinator::shutdown_and_wait() -> bool` + `SettingsWindow::shutdown() -> bool` preserving staging files on stalled workers, rotating file logger (`openscreenrec.log`, 2 MiB max, 5 archives) in `%LOCALAPPDATA%\OpenScreenRec\logs\` with token/ticket redaction, `%LOCALAPPDATA%\OpenScreenRec\edge-profile`, `schema_version = 1` migration & corrupt/future-version protection in `AppConfig`, and Media Foundation / missing-browser error UX.
+3. **Step 9.3 — Staging Script & Inno Setup Installer (`installer/openscreenrec.iss`)** *(Complete)*:
+   - Created [scripts/package-windows.ps1](../../scripts/package-windows.ps1) (external staging, version consistency checks across all 9 crates + `ui/package.json` + `openscreenrec.iss`, PE & CRT verification, user `README.txt`, no-installer ZIP `OpenScreenRec-0.2.0-windows-x64-portable.zip`, Inno Setup 7.1.1 x64 compilation, and `SHA256SUMS.txt` generation) and [installer/openscreenrec.iss](../../installer/openscreenrec.iss).
+4. **Step 9.4 — CI/CD Release Workflow & Clean-Machine Verification** *(Workflow & Local Verification Complete; CI/VM Run Pending)*:
+   - Added [`.github/workflows/release.yml`](../../.github/workflows/release.yml) (tag/dispatch gated, `x86_64-pc-windows-msvc` `+crt-static` build, pinned Inno Setup 7.1.1 x64 compilation, Portable ZIP parity check, silent install/upgrade/uninstall smoke test, `SHA256SUMS.txt`, and protected `release` environment draft release).
+   - Recorded local Windows 10 22H2 (`19045.6466`) regression results (`12` UI tests, `123` Rust workspace tests, hardware CLI suites, isolated space-path ZIP + future-schema checks) and pending CI/VM gates in [phase-9-final-acceptance.md](./phase-9-final-acceptance.md).
+
+---
+
+## 13. Step 9.1 Implementation & Verification Record
+
+1. **Files Changed**:
+   - `crates/app/assets/openscreenrec.ico` (new): multi-size 32-bit RGBA Windows icon (`16x16`, `24x24`, `32x32`, `48x48`, `64x64` BMP/DIB + `256x256` PNG).
+   - `crates/app/assets/openscreenrec.manifest` (new): Win32 application manifest (`PerMonitorV2`, `asInvoker`, Windows 10/11 compatibility, `longPathAware`).
+   - `crates/app/assets/openscreenrec.rc` (new): standard Win32 resource script reference matching embedded resource IDs and `0.2.0` metadata.
+   - `crates/app/build.rs` (new): pure-Rust COFF `.rsrc` object emitter embedding `RT_ICON` (3), `RT_GROUP_ICON` (14, ID `1`), `RT_VERSION` (16, ID `1`), and `RT_MANIFEST` (24, ID `1`) into `openscreenrec.exe` without requiring external `rc.exe` or `windres`.
+   - `crates/app/src/main.rs`: added `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, `is_cli_invocation()`, `attach_or_alloc_console_for_cli()`, `show_startup_error_dialog()`, `--version`/`--help` support, and `env!("CARGO_PKG_VERSION")` banner.
+   - `crates/app/Cargo.toml`, `crates/{audio,capture,core,desktop-shell,display,encoder,hotkey,region-selector}/Cargo.toml`, `ui/package.json`: updated version to `0.2.0`; added `Win32_System_Console`, `Win32_Storage_FileSystem`, `Win32_UI_WindowsAndMessaging` features in `crates/app/Cargo.toml` and `Win32_System_Console` in `crates/desktop-shell/Cargo.toml`.
+   - `crates/desktop-shell/src/lib.rs`: replaced `IDI_APPLICATION` with `load_embedded_icon()` via `LoadImageW(..., 1usize as *const u16, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)` using `SM_CXICON`/`SM_CYICON` and `SM_CXSMICON`/`SM_CYSMICON` with `DestroyIcon` cleanup on exit.
+   - `crates/desktop-shell/src/settings_window.rs`: added `show_ui_error_dialog()` (`MessageBoxW` when `GetConsoleWindow() == 0`) for missing `ui/dist/index.html` and failed browser/Edge spawn.
+   - `docs/implementation/phase-9-windows-packaging.md`: recorded approved Phase 9 decisions, permanent `AppId` GUID `{9F2CA7D8-7A19-4964-9673-775455A9D847}`, and Step 9.1 verification results.
+
+2. **Icon & Resource Implementation**:
+   - Original OpenScreenRec icon (`#18181B` rounded square, `#3B82F6` border, `#E4E4E7` viewfinder corners, `#EF4444` record dot) embedded across 6 resolutions (`16`, `24`, `32`, `48`, `64`, `256`).
+   - `VS_VERSION_INFO` verified via Windows `FileVersionInfo`: `ProductName = OpenScreenRec`, `CompanyName = OpenScreenRec Project`, `FileVersion = 0.2.0`, `ProductVersion = 0.2.0`, `FileDescription = OpenScreenRec Screen Recorder`, `OriginalFilename = openscreenrec.exe`, `InternalName = openscreenrec`, `LegalCopyright = Copyright (c) 2026 OpenScreenRec Project (MIT License)`.
+
+3. **Manifest & DPI Behavior**:
+   - `RT_MANIFEST` (ID `1`, `1,261` bytes) embedded and verified to declare `<dpiAwareness>PerMonitorV2</dpiAwareness>`, `<dpiAware>true/pm</dpiAware>`, `asInvoker`, Windows 10/11 `<supportedOS>`, and `longPathAware`.
+
+4. **GUI Subsystem Behavior**:
+   - Release binary `target/release/openscreenrec.exe` (`5,677,178` bytes) has `PE_SUBSYSTEM = 2` (`IMAGE_SUBSYSTEM_WINDOWS_GUI`).
+   - Smoke-tested GUI launch (`Start-Process target\release\openscreenrec.exe`): process stayed alive (`Running: True`, `MainWindowTitle: ''`) with no unwanted console window.
+
+5. **CLI Console Attachment Behavior**:
+   - Explicit CLI invocations (`--test-*`, `--bench*`, `--inspect-encoder`, `--measure-audio-clock`, `--help`, `-h`, `--version`, `-V`) preserve existing stdout pipes when redirected, otherwise call `AttachConsole(ATTACH_PARENT_PROCESS)` (falling back to `AllocConsole()` if no parent console exists) and bind `STD_OUTPUT_HANDLE` / `STD_ERROR_HANDLE` to `CONOUT$` before any `println!`/`eprintln!`.
+   - Verified `target\release\openscreenrec.exe --version`, `--inspect-encoder`, `--test-audio-devices`, and `--test-record 2` all emit full console output and exit with code `0`.
+
+6. **Tray Icon Changes**:
+   - `DesktopShell` loads the embedded application icon (`MAKEINTRESOURCEW(1)`) at `SM_CXSMICON x SM_CYSMICON` for `NOTIFYICONDATAW.hIcon` and `WNDCLASSEXW.hIconSm`, and `SM_CXICON x SM_CYICON` for `WNDCLASSEXW.hIcon`, falling back to `IDI_APPLICATION` only if resource `1` is absent, and calls `DestroyIcon` on shutdown. All tray menu items, status indicators, and hotkeys are unchanged.
+
+7. **Actual Release PE Inspection Results (`target/release/openscreenrec.exe` on `x86_64-pc-windows-gnu`)**:
+   - `PE_MACHINE`: `0x8664` (`x64`)
+   - `PE_SUBSYSTEM`: `2` (`WINDOWS_GUI`)
+   - `RT_ICON` (3): 6 entries (`16..256` px); `RT_GROUP_ICON` (14): 1 entry (`90` bytes); `RT_VERSION` (16): 1 entry (`832` bytes); `RT_MANIFEST` (24): 1 entry (`1,261` bytes, `PerMonitorV2 = True`)
+   - `Imported DLLs (24)`: `api-ms-win-core-synch-l1-2-0.dll`, `api-ms-win-core-winrt-error-l1-1-0.dll`, `api-ms-win-core-winrt-l1-1-0.dll`, `d3d11.dll`, `d3dcompiler_47.dll`, `gdi32.dll`, `kernel32.dll`, `mf.dll`, `mfplat.dll`, `mfreadwrite.dll`, `ntdll.dll`, `ole32.dll`, `oleaut32.dll`, `propsys.dll`, `psapi.dll`, `shell32.dll`, `user32.dll`, `userenv.dll`, `ws2_32.dll`, `bcryptprimitives.dll`, `bcrypt.dll`, `KERNEL32.dll`, `msvcrt.dll`, `ntdll.dll`
+   - `FFmpeg/FFprobe imports`: `[]` (zero)
+   - `CRT linkage`: `msvcrt.dll` (local GNU toolchain).
+
+8. **Tests & Verification Counts**:
+   - `cargo test --workspace --locked`: **110 passed, 0 failed** (`screenrec-audio` integration `14`, `screenrec-capture` unit `4` + `pip_compositor_test` `7` + `webcam_test` `3`, `screenrec-core` unit `22`, `screenrec-desktop-shell` unit `17` + `stream_api_test` `2` + `trim_api_test` `4` + `webcam_api_test` `1`, `screenrec-display` unit `2`, `screenrec-encoder` unit `10` + `mf_lifetime_test` `5` + `mf_trimmer_test` `17`, `screenrec-hotkey` unit `2`).
+   - Release CLI verification: `--version` (`OpenScreenRec 0.2.0`), `--inspect-encoder` (Intel Quick Sync + Microsoft H264 MFT + D3D11), `--test-audio-devices`, and `--test-record 2` (100 frames, `930,949` bytes, `ftyp`/`moov` verified) all exited `0`.
+
+9. **Unverified Target / Toolchain Limitations**:
+   - `x86_64-pc-windows-msvc` could not be compiled locally because Visual Studio Build Tools / `link.exe` are not installed (`error: linker link.exe not found`). MSVC release PE verification (including `+crt-static` absence of `VCRUNTIME140.dll`) must be verified on the `windows-latest` CI runner.
+
+10. **Phase 1–8 Regression Confirmation**:
+    - All 110 workspace tests and live WGC + Media Foundation H.264 release recording (`--test-record 2`) passed without regressions; capture, audio, hotkey, tray, webcam, and editor pipelines remain intact.
+
+---
+
+## 14. Step 9.2 Implementation & Verification Record
+
+1. **Files Changed**:
+   - `crates/core/src/diag.rs` & `crates/core/src/lib.rs`: added `FileLogger`, `init_file_logging()`, `init_file_logging_in()`, `log_info`/`log_warn`/`log_error`, `redact_sensitive()`, `LOG_MAX_FILE_BYTES` (`2 MiB`), `LOG_MAX_ARCHIVES` (`5`), and 4 unit tests.
+   - `crates/core/src/config.rs` & `crates/core/src/lib.rs`: added `CURRENT_CONFIG_SCHEMA_VERSION` (`1`), `AppConfig.schema_version`, `ConfigLoadReport`, `load_with_report()`, `load_from_path_with_report()`, `migrate_config()`, `backup_corrupt_config()`, and 3 unit tests.
+   - `crates/desktop-shell/src/single_instance.rs` (new) & `crates/desktop-shell/src/lib.rs`: added `SingleInstanceGuard`, `SingleInstanceOutcome`, `SINGLE_INSTANCE_MUTEX_NAME` (`Local\OpenScreenRecSingleInstance`), `notify_existing_instance()`, `WM_OSR_ACTIVATE_EXISTING` tray balloon handler, `DesktopShell::stop()` `WM_CLOSE` wakeup, and 4 unit tests.
+   - `crates/desktop-shell/src/export_coordinator.rs`: updated `shutdown_and_wait(&self, timeout: Duration) -> bool` so stalled workers return `false` at `timeout` without blocking indefinitely on `handle.join()`.
+   - `crates/desktop-shell/src/settings_window.rs`: relocated Edge profile to `%LOCALAPPDATA%\OpenScreenRec\edge-profile` (`edge_profile_dir()`, `build_edge_launch_args()`), updated `SettingsWindow::shutdown() -> bool` to sweep stale staging files only when `shutdown_and_wait` returns `true`, improved missing-UI/missing-browser `MessageBoxW` copy, and added 2 unit tests.
+   - `crates/desktop-shell/Cargo.toml`: added `Win32_Security` feature for `CreateMutexW`.
+   - `crates/app/src/main.rs`: wired `init_file_logging`, panic hook, `SingleInstanceGuard::acquire()`, `MediaFoundationContext::init()` preflight (actionable Windows N/KN Media Feature Pack message), `AppConfig::load_with_report()` logging, and ordered shutdown releasing `_single_instance_guard` last.
+   - `docs/implementation/phase-9-windows-packaging.md`: recorded Step 9.2 implementation and verification results.
+
+2. **Mutex Naming & Isolation Model**:
+   - Uses `Local\OpenScreenRecSingleInstance` via `CreateMutexW`. The `Local\` mutex is **session-scoped, with security governed by its Windows security descriptor** (created with default user DACL in the caller's session, preventing cross-session interference while blocking duplicate tray/server instances within the same session). Duplicate launches notify the existing `OpenScreenRec_FloatingToolbar` window via local Win32 `PostMessageW(WM_OSR_ACTIVATE_EXISTING)` (no network IPC) and exit cleanly.
+
+3. **Shutdown Lifecycle**:
+   - `ShellAction::Exit` breaks the main loop -> `camera_coordinator.stop_preview("app_shutdown")` -> finalize `active_recording` (logging any error) -> release `active_recording_guard` -> `desktop_shell.stop()` (`WM_CLOSE`) -> `settings_window.shutdown()` (5s bounded `export_coordinator.shutdown_and_wait`; sweeps `.partial.mp4` only if workers finished cleanly, otherwise logs warning and preserves staging for next startup) -> drop `hotkey_manager`, `desktop_shell`, and `_single_instance_guard` last.
+
+4. **Logging Destination & Rotation/Retention Policy**:
+   - Directory: `%LOCALAPPDATA%\OpenScreenRec\logs\` (`openscreenrec.log`).
+   - Policy: rotates at `2 MiB` (`LOG_MAX_FILE_BYTES = 2_097_152`), retaining up to `5` archives (`openscreenrec.1.log` .. `openscreenrec.5.log`, <= ~12 MiB total). CLI modes echo to both file and console; GUI mode writes to file without spawning a console.
+
+5. **Sensitive-Data Redaction Behavior**:
+   - `redact_sensitive()` masks `ticket=`, `token=`, `auth_token=`, `password=`, `secret=`, `X-OpenScreenRec-Token:`, `Authorization:`, and JSON `"authToken"`/`"ticket"`/`"token"`/`"password"`/`"secret"` values with `[REDACTED]` prior to disk or console output.
+
+6. **Edge Profile Migration Behavior**:
+   - Relocated from `%TEMP%\openscreenrec_edge_profile` to `%LOCALAPPDATA%\OpenScreenRec\edge-profile`. Created on demand, preserved across startups/shutdowns, and stale `%TEMP%` cache is intentionally not copied. Default-browser `rundll32` fallback remains intact.
+
+7. **Configuration Schema & Migration Rules**:
+   - `CURRENT_CONFIG_SCHEMA_VERSION = 1`. Unversioned configs (`schema_version = 0`) migrate to `1` and persist atomically while preserving all hotkeys, video/audio/webcam/screenshot settings, and custom `output_directory`. Unknown future versions (`> 1`) are never overwritten; corrupt JSON is backed up to `config.json.corrupt.<timestamp>` before loading defaults.
+
+8. **Missing-Browser & Startup Errors**:
+   - Missing `ui/dist/index.html`, missing Edge + failed default browser, `SingleInstanceGuard` failure, and `MFStartup` failure (Windows N/KN Media Feature Pack guidance) present clear user-facing `MessageBoxW` dialogs without raw COM HRESULTs while logging technical details to `openscreenrec.log`.
+
+9. **Test Names & Exact Counts**:
+   - `cargo test --workspace --locked`: **123 passed, 0 failed** (`screenrec-core`: `29` including 4 new `diag` + 3 new `config` migration tests; `screenrec-desktop-shell`: `30` (`23` unit including 4 `single_instance` + 2 `edge_profile` tests, `2` `stream_api_test`, `4` `trim_api_test`, `1` `webcam_api_test`); `screenrec-audio`: `14`; `screenrec-capture`: `14` (`4` + `7` + `3`); `screenrec-display`: `2`; `screenrec-encoder`: `32` (`10` + `5` + `17`); `screenrec-hotkey`: `2`).
+   - Release CLI & GUI verification: `--test-record 2` (`120` frames @ `60 FPS`, `736,929` bytes, exited `0`), live 2-instance GUI launch (`p1_alive=True`, `p2_exited=True`, `active_count=1`, persisted to `%LOCALAPPDATA%\OpenScreenRec\logs\openscreenrec.log`), and PE inspection (`5,869,745` bytes, `x64`, `WINDOWS_GUI`, 24 OS DLLs, zero FFmpeg imports, all resources intact).
+
+10. **Remaining Limitations**:
+    - `x86_64-pc-windows-msvc` (`+crt-static`) remains **mandatory for Step 9.4 CI verification** because local MSVC `link.exe` / VS Build Tools are not installed.
+    - Installer scripts (Inno Setup 7.1.1 x64), Portable ZIP, and CI release workflow remain deferred to Steps 9.3–9.4.
+
+11. **Confirmation**:
+    - All Phase 1–8 capture, audio, hotkey, tray, webcam, screenshot, and trimming pipelines remain intact (`123/123` tests passing, zero regressions).
+
+---
+
+## 15. Step 9.3 Implementation & Verification Record
+
+1. **Files Created / Changed**:
+   - [scripts/package-windows.ps1](../../scripts/package-windows.ps1) (new): reproducible Windows x64 staging, version consistency gate, PE & CRT verification, user `README.txt` generator, Portable ZIP builder, pinned Inno Setup 7.1.1 x64 compiler invocation, and `SHA256SUMS.txt` manifest generator.
+   - [installer/openscreenrec.iss](../../installer/openscreenrec.iss) (new): Inno Setup 7.1.1 x64 script (`AppId={{9F2CA7D8-7A19-4964-9673-775455A9D847}}`, `AppVersion=0.2.0`, `AppPublisher=OpenScreenRec Project`, per-user `{localappdata}\Programs\OpenScreenRec`, `PrivilegesRequired=lowest`, `MinVersion=10.0.19045`, `AppMutex=Local\OpenScreenRecSingleInstance`, `CloseApplications=yes`, Start Menu shortcut, optional Desktop shortcut `unchecked`, unsigned, and interactive-only optional settings/logs/Edge-profile cleanup that never deletes recordings).
+   - `docs/implementation/phase-9-windows-packaging.md` & `docs/README.md`: updated with Step 9.3 design corrections and verification results.
+
+2. **Staging Tree Structure** (built outside source tree in `%TEMP%\openscreenrec-dist-0.2.0\staging\OpenScreenRec\`):
+   - `openscreenrec.exe` (`5,869,745` bytes)
+   - `LICENSE` (`1,091` bytes)
+   - `README.txt` (`3,722` bytes)
+   - `ui\dist\index.html` (`518` bytes)
+   - `ui\dist\assets\index-DexiYzGz.css` (`61` bytes)
+   - `ui\dist\assets\index-DmynUp1y.js` (`366,811` bytes)
+
+3. **Version Consistency & PE Verification**:
+   - Verified `0.2.0` across all 9 `crates/*/Cargo.toml`, `ui/package.json`, `installer/openscreenrec.iss`, and `openscreenrec.exe` `FileVersionInfo`.
+   - Default `package-windows.ps1` enforces `x86_64-pc-windows-msvc` + `-C target-feature=+crt-static` and rejects dynamic CRT imports (`VCRUNTIME140.dll`, `msvcrt.dll`) and FFmpeg/FFprobe imports. For local packaging-script/ZIP testing where `link.exe` is unavailable, `-ExecutablePath target\release\openscreenrec.exe -AllowNonMsvcTestArtifact -SkipInstaller` was used and explicitly labeled as a **non-MSVC packaging test artifact**.
+
+4. **Portable ZIP & Test-Only Packaging Verification**:
+   - Official release `SHA256SUMS.txt` is generated only for `x86_64-pc-windows-msvc` + `+crt-static` builds (never for GNU/non-MSVC test binaries).
+   - Local `-AllowNonMsvcTestArtifact -SkipInstaller` emits `OpenScreenRec-0.2.0-windows-x64-TEST-ONLY-portable.zip` into `%TEMP%\openscreenrec-test-dist-0.2.0` (separate from official release output), with `SHA256SUMS.txt` omitted.
+
+5. **Test Counts**:
+   - `npm ci --prefix ui` + `npm run build --prefix ui` + `npm test --prefix ui`: **12 passed, 0 failed** (`3` suites).
+   - `cargo test --workspace --locked`: **123 passed, 0 failed**.
+
+6. **Unverified Local Toolchain Items (Mandatory in Step 9.4 CI)**:
+   - `x86_64-pc-windows-msvc` + `+crt-static` release compilation and PE static-CRT check (no local VS Build Tools / `link.exe`).
+   - Inno Setup 7.1.1 x64 compilation (`ISCC.exe` not installed locally), installer UI, upgrade, and uninstall smoke tests on a clean Windows VM/runner.
+   - No real user recordings or `%APPDATA%\OpenScreenRec\config.json` were modified or deleted during testing.

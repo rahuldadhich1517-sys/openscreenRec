@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod export_coordinator;
 pub mod settings_window;
+pub mod single_instance;
 pub mod stream;
 pub mod thumbnail;
 pub use export_coordinator::{
@@ -13,6 +14,10 @@ pub use export_coordinator::{
     ExportJobStatus, OperationAdmission, RecordingAdmissionGuard, MAX_EXPORT_JOB_HISTORY,
 };
 pub use settings_window::{SettingsPayload, SettingsWindow};
+pub use single_instance::{
+    notify_existing_instance, SingleInstanceGuard, SingleInstanceOutcome,
+    SINGLE_INSTANCE_MUTEX_NAME, WM_OSR_ACTIVATE_EXISTING,
+};
 pub use thumbnail::copy_image_file_to_clipboard;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -21,16 +26,18 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIIF_INFO, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, InsertMenuW, LoadCursorW, LoadIconW,
-    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    IDC_ARROW, IDI_APPLICATION, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE,
-    SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, InsertMenuW, LoadCursorW,
+    LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SWP_NOACTIVATE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -147,6 +154,12 @@ impl DesktopShell {
     pub fn stop(&self) {
         self.is_running
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        let hwnd = self.hwnd.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
     }
 }
 
@@ -177,7 +190,16 @@ fn run_shell_thread(
     unsafe {
         let hinstance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
         let cursor = LoadCursorW(0, IDC_ARROW);
-        let icon = LoadIconW(0, IDI_APPLICATION);
+        let (icon_lg, owns_icon_lg) = load_embedded_icon(
+            hinstance,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+        );
+        let (icon_sm, owns_icon_sm) = load_embedded_icon(
+            hinstance,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+        );
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -186,12 +208,12 @@ fn run_shell_thread(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: icon,
+            hIcon: icon_lg,
             hCursor: cursor,
             hbrBackground: 0 as HBRUSH,
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
-            hIconSm: icon,
+            hIconSm: icon_sm,
         };
 
         RegisterClassExW(&wc);
@@ -212,6 +234,12 @@ fn run_shell_thread(
         );
 
         if hwnd == 0 {
+            if owns_icon_lg {
+                DestroyIcon(icon_lg);
+            }
+            if owns_icon_sm {
+                DestroyIcon(icon_sm);
+            }
             let _ = Arc::from_raw(state_ptr as *const Mutex<ShellState>);
             return;
         }
@@ -226,7 +254,7 @@ fn run_shell_thread(
         nid.uID = 101;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_ICON_NOTIFY;
-        nid.hIcon = icon;
+        nid.hIcon = icon_sm;
 
         let tip_text = wide_str("OpenScreenRec (Alt+S to record)");
         for (i, &ch) in tip_text.iter().enumerate().take(127) {
@@ -246,6 +274,12 @@ fn run_shell_thread(
 
         Shell_NotifyIconW(NIM_DELETE, &nid);
         DestroyWindow(hwnd);
+        if owns_icon_lg {
+            DestroyIcon(icon_lg);
+        }
+        if owns_icon_sm {
+            DestroyIcon(icon_sm);
+        }
     }
 
     let _ = unsafe { Arc::from_raw(state_ptr as *const Mutex<ShellState>) };
@@ -547,6 +581,28 @@ unsafe extern "system" fn shell_wnd_proc(
             }
             return 0;
         }
+        WM_OSR_ACTIVATE_EXISTING => {
+            let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 101;
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = NIIF_INFO;
+            let title = wide_str("OpenScreenRec is already running");
+            for (i, &ch) in title.iter().enumerate().take(63) {
+                nid.szInfoTitle[i] = ch;
+            }
+            let info = wide_str("Press Alt+S to record or right-click the OpenScreenRec tray icon.");
+            for (i, &ch) in info.iter().enumerate().take(255) {
+                nid.szInfo[i] = ch;
+            }
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+            return 0;
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            return 0;
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             return 0;
@@ -555,6 +611,22 @@ unsafe extern "system" fn shell_wnd_proc(
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe fn load_embedded_icon(hinstance: isize, cx: i32, cy: i32) -> (HICON, bool) {
+    let icon = LoadImageW(
+        hinstance,
+        1usize as *const u16,
+        IMAGE_ICON,
+        cx,
+        cy,
+        LR_DEFAULTCOLOR,
+    ) as HICON;
+    if icon != 0 {
+        (icon, true)
+    } else {
+        (LoadIconW(0, IDI_APPLICATION), false)
+    }
 }
 
 fn wide_str(s: &str) -> Vec<u16> {

@@ -1,7 +1,19 @@
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::geometry::Point;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Current canonical configuration schema version.
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLoadReport {
+    CreatedDefault,
+    Current,
+    Migrated { from_version: u32, to_version: u32 },
+    FutureVersionPreserved { found_version: u32 },
+    RecoveredFromCorrupt { backup_path: Option<PathBuf>, error: String },
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HotkeyConfig {
@@ -365,6 +377,8 @@ impl Default for WebcamConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub schema_version: u32,
     pub hotkeys: HotkeyConfig,
     pub video: VideoConfig,
     pub audio: AudioConfig,
@@ -380,6 +394,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         let output_directory = dirs_output_folder();
         Self {
+            schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
             hotkeys: HotkeyConfig::default(),
             video: VideoConfig::default(),
             audio: AudioConfig::default(),
@@ -412,7 +427,87 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::config_file_path();
-        Self::load_from_path(&path).unwrap_or_default()
+        Self::load_from_path_with_report(&path).0
+    }
+
+    pub fn load_with_report() -> (Self, ConfigLoadReport) {
+        let path = Self::config_file_path();
+        Self::load_from_path_with_report(&path)
+    }
+
+    pub fn load_from_path_with_report(path: &Path) -> (Self, ConfigLoadReport) {
+        if !path.exists() {
+            return (Self::default(), ConfigLoadReport::CreatedDefault);
+        }
+
+        let content = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) => {
+                let backup = backup_corrupt_config(path);
+                return (
+                    Self::default(),
+                    ConfigLoadReport::RecoveredFromCorrupt {
+                        backup_path: backup,
+                        error: e.to_string(),
+                    },
+                );
+            }
+        };
+
+        let raw_value: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(e) => {
+                let backup = backup_corrupt_config(path);
+                return (
+                    Self::default(),
+                    ConfigLoadReport::RecoveredFromCorrupt {
+                        backup_path: backup,
+                        error: e.to_string(),
+                    },
+                );
+            }
+        };
+
+        let found_version = raw_value
+            .get("schema_version")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+
+        if found_version > CURRENT_CONFIG_SCHEMA_VERSION {
+            // Never overwrite or destroy an unknown future schema file.
+            return (
+                Self::default(),
+                ConfigLoadReport::FutureVersionPreserved { found_version },
+            );
+        }
+
+        let mut cfg: Self = match serde_json::from_value(raw_value) {
+            Ok(c) => c,
+            Err(e) => {
+                let backup = backup_corrupt_config(path);
+                return (
+                    Self::default(),
+                    ConfigLoadReport::RecoveredFromCorrupt {
+                        backup_path: backup,
+                        error: e.to_string(),
+                    },
+                );
+            }
+        };
+
+        if found_version < CURRENT_CONFIG_SCHEMA_VERSION {
+            migrate_config(&mut cfg, found_version);
+            let _ = cfg.save_to_path(path);
+            return (
+                cfg,
+                ConfigLoadReport::Migrated {
+                    from_version: found_version,
+                    to_version: CURRENT_CONFIG_SCHEMA_VERSION,
+                },
+            );
+        }
+
+        (cfg, ConfigLoadReport::Current)
     }
 
     pub fn load_from_path(path: &Path) -> AppResult<Self> {
@@ -420,7 +515,21 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let content = std::fs::read_to_string(path)?;
-        Self::from_json(&content)
+        let mut cfg = Self::from_json(&content)?;
+        if cfg.schema_version > CURRENT_CONFIG_SCHEMA_VERSION {
+            return Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Unsupported future configuration schema version {}",
+                    cfg.schema_version
+                ),
+            )));
+        }
+        if cfg.schema_version < CURRENT_CONFIG_SCHEMA_VERSION {
+            let from = cfg.schema_version;
+            migrate_config(&mut cfg, from);
+        }
+        Ok(cfg)
     }
 
     pub fn save(&self) -> AppResult<()> {
@@ -449,6 +558,33 @@ impl AppConfig {
 
     pub fn from_json(json: &str) -> AppResult<Self> {
         Ok(serde_json::from_str(json)?)
+    }
+}
+
+fn migrate_config(cfg: &mut AppConfig, from_version: u32) {
+    let mut ver = from_version;
+    if ver == 0 {
+        // v0 (unversioned Phase 1-8) -> v1: attach canonical schema_version while preserving all user fields.
+        ver = 1;
+    }
+    cfg.schema_version = ver.max(CURRENT_CONFIG_SCHEMA_VERSION);
+}
+
+fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let backup_name = format!(
+        "{}.corrupt.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json"),
+        ts
+    );
+    let backup_path = path.with_file_name(backup_name);
+    if std::fs::copy(path, &backup_path).is_ok() {
+        Some(backup_path)
+    } else {
+        None
     }
 }
 
@@ -693,5 +829,135 @@ mod tests {
         assert_eq!(WebcamSize::Small.scale_fraction(), 0.18);
         assert_eq!(WebcamSize::Medium.scale_fraction(), 0.24);
         assert_eq!(WebcamSize::Large.scale_fraction(), 0.32);
+    }
+
+    #[test]
+    fn test_legacy_unversioned_config_migrates_and_preserves_settings() {
+        let temp_dir = std::env::temp_dir().join(format!("osr_cfg_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("config.json");
+
+        let legacy_json = r#"{
+            "hotkeys": {
+                "record_toggle": "Ctrl+Alt+R",
+                "pause_resume": "Ctrl+Alt+P",
+                "action_trigger": "Ctrl+Alt+D"
+            },
+            "video": {
+                "framerate": 60,
+                "quality": 90,
+                "quality_preset": "high",
+                "custom_bitrate_kbps": 12000,
+                "resolution_preset": "p1080",
+                "encoder_mode": "hardware",
+                "capture_cursor": false,
+                "highlight_cursor": true,
+                "hardware_accel": true
+            },
+            "audio": {
+                "record_microphone": false,
+                "record_system_audio": true,
+                "noise_reduction": true,
+                "microphone_device_id": "mic-123",
+                "playback_device_id": "spk-456",
+                "microphone_gain": 1.25,
+                "system_audio_gain": 0.75,
+                "microphone_muted": true,
+                "system_audio_muted": false
+            },
+            "floating_toolbar": {
+                "position": {"x": 320, "y": 440},
+                "is_pinned": false,
+                "auto_hide": false
+            },
+            "output_directory": "D:\\CustomCaptures",
+            "screenshot": {
+                "default_mode": "primary",
+                "format": "png",
+                "copy_to_clipboard": false,
+                "save_directory": "D:\\CustomScreenshots"
+            },
+            "webcam": {
+                "enabled": true,
+                "device_id": "cam-01",
+                "position": "top-left",
+                "size": "large",
+                "shape": "rounded-rect",
+                "mirror": false
+            }
+        }"#;
+        std::fs::write(&path, legacy_json).unwrap();
+
+        let (migrated, report) = AppConfig::load_from_path_with_report(&path);
+        assert_eq!(
+            report,
+            ConfigLoadReport::Migrated {
+                from_version: 0,
+                to_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            }
+        );
+        assert_eq!(migrated.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert_eq!(migrated.output_directory, PathBuf::from(r"D:\CustomCaptures"));
+        assert_eq!(migrated.hotkeys.record_toggle, "Ctrl+Alt+R");
+        assert_eq!(migrated.video.framerate, 60);
+        assert_eq!(migrated.audio.microphone_device_id.as_deref(), Some("mic-123"));
+        assert_eq!(migrated.screenshot.save_directory, Some(PathBuf::from(r"D:\CustomScreenshots")));
+        assert!(migrated.webcam.enabled);
+        assert_eq!(migrated.webcam.position, WebcamPosition::TopLeft);
+
+        // Reopening migrated config reports Current
+        let (reopened, report2) = AppConfig::load_from_path_with_report(&path);
+        assert_eq!(report2, ConfigLoadReport::Current);
+        assert_eq!(reopened, migrated);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_future_schema_version_is_preserved_without_overwrite() {
+        let temp_dir = std::env::temp_dir().join(format!("osr_cfg_fut_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("config.json");
+
+        let future_json = r#"{"schema_version": 99, "future_key": "keep-me"}"#;
+        std::fs::write(&path, future_json).unwrap();
+
+        let (cfg, report) = AppConfig::load_from_path_with_report(&path);
+        assert_eq!(
+            report,
+            ConfigLoadReport::FutureVersionPreserved { found_version: 99 }
+        );
+        assert_eq!(cfg.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        // Original future file on disk must remain untouched
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future_json);
+        assert!(AppConfig::load_from_path(&path).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_corrupt_config_recovery_preserves_backup() {
+        let temp_dir = std::env::temp_dir().join(format!("osr_cfg_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("config.json");
+
+        let corrupt = "{ not valid json !!!";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let (cfg, report) = AppConfig::load_from_path_with_report(&path);
+        assert_eq!(cfg.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        match report {
+            ConfigLoadReport::RecoveredFromCorrupt { backup_path, .. } => {
+                let bp = backup_path.expect("corrupt backup path must be created");
+                assert!(bp.is_file());
+                assert_eq!(std::fs::read_to_string(&bp).unwrap(), corrupt);
+            }
+            other => panic!("Expected RecoveredFromCorrupt, got {:?}", other),
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

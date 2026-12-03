@@ -6,9 +6,11 @@ This directory contains the architecture, engineering specifications, audit trai
 
 ## Documentation Index
 
-### Phase 9 — Windows Packaging, Installation & Distribution (Planned)
+### Phase 9 — Windows Packaging, Installation & Distribution (Steps 9.1–9.4 Implemented; Pending CI & Clean-VM Acceptance)
+- **[Phase 9: Final Acceptance & Release Verification Report](./implementation/phase-9-final-acceptance.md)**  
+  *Verification status (`PENDING CI & CLEAN-VM ACCEPTANCE`), local Windows 10 22H2 (`19045.6466`) regression (`12` UI tests, `123` Rust tests, hardware CLI suites, isolated space-path ZIP & future-schema preservation), and remaining `.github/workflows/release.yml` MSVC `+crt-static` / Inno Setup 7.1.1 / Windows 11 & 10 VM acceptance gates.*
 - **[Phase 9: Windows Packaging, Installation & Distribution Architecture](./implementation/phase-9-windows-packaging.md)**  
-  *Design and planning specification (no production code modified): PE import & runtime audit (`PE_SUBSYSTEM`, Windows inbox DLLs, `+crt-static` MSVC release CRT strategy, test-only FFmpeg verification), Inno Setup vs WiX vs MSIX comparison selecting Inno Setup 6 (`OpenScreenRec-<version>-windows-x64-setup.exe` + portable ZIP), production bundle layout (`openscreenrec.exe` + `ui/dist/`), Microsoft Edge App Mode (`%LOCALAPPDATA%\OpenScreenRec\edge-profile`) & missing-Edge fallback policy, per-user default / optional per-machine install layout, strict user recording & config preservation across upgrades/uninstall, clean-machine prerequisites, conditional Authenticode signing & SmartScreen plan, reproducible GitHub Actions release pipeline, and clean-VM acceptance checklist.*
+  *Implementation & packaging specification for OpenScreenRec `0.2.0`: Step 9.1 (Windows `.ico`, `PerMonitorV2` manifest, `VERSIONINFO`, GUI subsystem + CLI console attachment, tray icon integration, startup error dialogs), Step 9.2 (`Local\OpenScreenRecSingleInstance` session-scoped mutex, bounded shutdown, `%LOCALAPPDATA%\OpenScreenRec\logs` rotating file logger with token/ticket redaction, `%LOCALAPPDATA%\OpenScreenRec\edge-profile`, `schema_version = 1` config migration & future-schema preservation), Step 9.3 (`scripts/package-windows.ps1` staging + no-installer ZIP + `SHA256SUMS.txt` and `installer/openscreenrec.iss` for Inno Setup 7.1.1 x64), and Step 9.4 (`.github/workflows/release.yml` & acceptance tracking).*
 
 ### Phase 8 — Basic Video Editor & Non-Destructive Trimming (Complete & Accepted)
 - **[Phase 8: Final Hardware Verification, End-to-End Acceptance & Regression Closure](./implementation/phase-8-final-acceptance.md)**  

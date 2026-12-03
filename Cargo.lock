@@ -31,7 +31,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "openscreenrec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "screenrec-audio",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "screenrec-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "screenrec-core",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "screenrec-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "screenrec-core",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "screenrec-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "screenrec-desktop-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "screenrec-capture",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "screenrec-display"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "screenrec-core",
  "thiserror",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "screenrec-encoder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "screenrec-core",
  "serde",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "screenrec-hotkey"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "screenrec-core",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "screenrec-region-selector"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "screenrec-core",

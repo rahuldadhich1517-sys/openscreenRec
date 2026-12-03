@@ -306,6 +306,19 @@ impl SettingsWindow {
             return;
         }
 
+        let dist_dir = find_ui_dist_dir();
+        if !dist_dir.join("index.html").exists() {
+            screenrec_core::log_error(
+                "SettingsWindow",
+                "UI assets missing (ui/dist/index.html not found)",
+            );
+            show_ui_error_dialog(
+                "OpenScreenRec — Missing UI Assets",
+                "OpenScreenRec could not find its user interface files (ui/dist/index.html).\n\nPlease reinstall OpenScreenRec or rebuild the UI bundle.",
+            );
+            return;
+        }
+
         // 4. Launch new dedicated window with spacious size for Library/Settings
         let tab_param = payload
             .settings_tab
@@ -315,21 +328,30 @@ impl SettingsWindow {
             .unwrap_or_default();
         let url = format!("http://127.0.0.1:{}/?modal={}{}", self.port, mode, tab_param);
         let edge_path = find_edge_binary();
-        let profile_dir = std::env::temp_dir().join("openscreenrec_edge_profile");
-        let _ = std::fs::create_dir_all(&profile_dir);
+        let profile_dir = edge_profile_dir();
+        let profile_ready = match std::fs::create_dir_all(&profile_dir) {
+            Ok(()) => true,
+            Err(e) => {
+                screenrec_core::log_warn(
+                    "SettingsWindow",
+                    &format!("Could not create Edge profile directory: {}", e),
+                );
+                false
+            }
+        };
 
-        let spawned = if let Some(path) = edge_path {
-            println!(
-                "[Diagnostic:Stage 3] Spawning Edge App Mode: {:?} --app={} --window-size=920,800",
-                path, url
+        let spawned = if let (Some(path), true) = (edge_path, profile_ready) {
+            let launch_args = build_edge_launch_args(&url, &profile_dir);
+            screenrec_core::log_info(
+                "SettingsWindow",
+                &format!("Spawning Microsoft Edge App Mode (mode={})", mode),
             );
-            Command::new(path)
-                .arg(format!("--app={}", url))
-                .arg("--window-size=920,800")
-                .arg(format!("--user-data-dir={}", profile_dir.display()))
-                .spawn()
+            Command::new(path).args(&launch_args).spawn()
         } else {
-            println!("[Diagnostic:Stage 3] Edge not found in standard paths. Launching default browser: {}", url);
+            screenrec_core::log_warn(
+                "SettingsWindow",
+                "Microsoft Edge unavailable or profile dir unwritable; falling back to default browser",
+            );
             Command::new("rundll32")
                 .arg("url.dll,FileProtocolHandler")
                 .arg(&url)
@@ -340,10 +362,23 @@ impl SettingsWindow {
             Ok(child) => {
                 *proc_guard = Some(child);
                 self.is_open.store(true, Ordering::Relaxed);
-                println!("[Diagnostic:Stage 3] App window successfully spawned on port {}", self.port);
+                screenrec_core::log_info(
+                    "SettingsWindow",
+                    &format!("App window spawned on local port {}", self.port),
+                );
             }
             Err(e) => {
-                eprintln!("[Diagnostic:Stage 3] Failed to launch App window: {}", e);
+                screenrec_core::log_error(
+                    "SettingsWindow",
+                    &format!("Failed to launch Edge or default browser: {}", e),
+                );
+                show_ui_error_dialog(
+                    "OpenScreenRec — Browser Unavailable",
+                    &format!(
+                        "OpenScreenRec could not open Microsoft Edge or your default web browser.\n\nPlease install Microsoft Edge or set a default browser in Windows Settings, or open:\n{}",
+                        url
+                    ),
+                );
             }
         }
     }
@@ -365,7 +400,6 @@ impl SettingsWindow {
         self.state
             .camera_coordinator
             .stop_preview(Some("settings_window_closed"));
-        let _ = self.cleanup_stale_partial_exports();
         let mut proc_guard = self.child_process.lock().unwrap();
         if let Some(mut child) = proc_guard.take() {
             let _ = child.kill();
@@ -373,13 +407,23 @@ impl SettingsWindow {
     }
 
     /// Shutdown hook for full application exit: cooperatively cancels any active export worker
-    /// and waits for Media Foundation COM handles to close before sweeping stale staging files.
-    pub fn shutdown(&self) {
+    /// and waits within a bounded timeout for Media Foundation handles to close before sweeping stale staging files.
+    /// Returns `true` if export workers completed cleanly (safe to sweep), `false` if stalled (staging preserved).
+    pub fn shutdown(&self) -> bool {
         self.close();
-        self.state
+        let clean = self
+            .state
             .export_coordinator
             .shutdown_and_wait(Duration::from_secs(5));
-        let _ = self.cleanup_stale_partial_exports();
+        if clean {
+            let _ = self.cleanup_stale_partial_exports();
+        } else {
+            screenrec_core::log_warn(
+                "SettingsWindow",
+                "Export worker did not finish within shutdown timeout; preserving staging files for next-startup recovery",
+            );
+        }
+        clean
     }
 
     /// Issue a read-only stream ticket with a custom TTL (used for route-level expiry testing).
@@ -414,6 +458,31 @@ fn generate_session_token() -> String {
     }
     let mixed = now ^ (pid << 64) ^ ((qpc as u128) << 32) ^ 0x517cc1b727220a95_u128;
     format!("{:032x}", mixed)
+}
+
+pub fn edge_profile_dir() -> PathBuf {
+    edge_profile_dir_from_env(
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var("USERPROFILE").ok().as_deref(),
+    )
+}
+
+pub fn edge_profile_dir_from_env(local_app_data: Option<&str>, user_profile: Option<&str>) -> PathBuf {
+    if let Some(local) = local_app_data.filter(|s| !s.is_empty()) {
+        PathBuf::from(local).join("OpenScreenRec").join("edge-profile")
+    } else if let Some(home) = user_profile.filter(|s| !s.is_empty()) {
+        PathBuf::from(home).join(".openscreenrec").join("edge-profile")
+    } else {
+        PathBuf::from("edge-profile")
+    }
+}
+
+pub fn build_edge_launch_args(url: &str, profile_dir: &Path) -> Vec<String> {
+    vec![
+        format!("--app={}", url),
+        "--window-size=920,800".to_string(),
+        format!("--user-data-dir={}", profile_dir.display()),
+    ]
 }
 
 fn find_edge_binary() -> Option<PathBuf> {
@@ -568,6 +637,26 @@ fn url_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&result).to_string()
+}
+
+fn show_ui_error_dialog(title: &str, message: &str) {
+    #[cfg(not(test))]
+    unsafe {
+        if windows_sys::Win32::System::Console::GetConsoleWindow() != 0 {
+            return;
+        }
+        let title_w: Vec<u16> = format!("{}\0", title).encode_utf16().collect();
+        let body_w: Vec<u16> = format!("{}\0", message).encode_utf16().collect();
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            0,
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+        );
+    }
+    #[cfg(test)]
+    let _ = (title, message);
 }
 
 fn find_ui_dist_dir() -> PathBuf {
@@ -2223,5 +2312,50 @@ mod tests {
 
         settings.close();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_edge_profile_dir_prefers_localappdata_and_builds_args() {
+        let p = edge_profile_dir_from_env(
+            Some(r"C:\Users\Alice\AppData\Local"),
+            Some(r"C:\Users\Alice"),
+        );
+        assert_eq!(
+            p,
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\OpenScreenRec\edge-profile")
+        );
+
+        let fallback = edge_profile_dir_from_env(None, Some(r"C:\Users\Alice"));
+        assert_eq!(
+            fallback,
+            PathBuf::from(r"C:\Users\Alice\.openscreenrec\edge-profile")
+        );
+
+        let args = build_edge_launch_args("http://127.0.0.1:4321/?modal=settings", &p);
+        assert_eq!(
+            args,
+            vec![
+                "--app=http://127.0.0.1:4321/?modal=settings",
+                "--window-size=920,800",
+                r"--user-data-dir=C:\Users\Alice\AppData\Local\OpenScreenRec\edge-profile",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_edge_profile_dir_created_and_preserved_across_shutdown() {
+        let base = std::env::temp_dir().join(format!("osr_edge_prof_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let profile = edge_profile_dir_from_env(Some(base.to_str().unwrap()), None);
+        std::fs::create_dir_all(&profile).unwrap();
+        let marker = profile.join("Preferences");
+        std::fs::write(&marker, b"{}").unwrap();
+
+        let settings = SettingsWindow::new_with_coordinator(CameraSessionCoordinator::new());
+        assert!(settings.shutdown());
+        assert!(profile.is_dir());
+        assert!(marker.is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
