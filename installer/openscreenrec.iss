@@ -7,7 +7,7 @@
 ; Initial Release Status: Unsigned (no SignTool / SignedUninstaller configured)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.3.0"
 #endif
 
 #ifndef MySourceDir
@@ -20,7 +20,7 @@
 #define MyAppRepoURL "https://github.com/rahuldadhich1517-sys/openscreenRec"
 #define MyAppSupportURL "https://github.com/rahuldadhich1517-sys/openscreenRec/issues"
 #define MyAppUpdatesURL "https://github.com/rahuldadhich1517-sys/openscreenRec/releases"
-; Permanent AppId GUID — never regenerate across versions
+; Permanent AppId GUID â€” never regenerate across versions
 #define MyAppId "{{9F2CA7D8-7A19-4964-9673-775455A9D847}"
 
 [Setup]

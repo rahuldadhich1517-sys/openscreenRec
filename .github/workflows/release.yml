@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (SemVer without v prefix, e.g. 0.2.0)'
+        description: 'Release version (SemVer without v prefix, e.g. 0.3.0)'
         required: true
-        default: '0.2.0'
+        default: '0.3.0'
 
 permissions:
   contents: read
@@ -19,29 +19,36 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Resolve release version
         id: ver
         shell: pwsh
+        env:
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+          INPUT_VERSION_VAL: ${{ inputs.version }}
         run: |
-          if ("${{ github.ref }}" -like "refs/tags/v*") {
-            $v = "${{ github.ref_name }}".TrimStart('v')
+          $ErrorActionPreference = "Stop"
+          if ($env:GITHUB_REF_VAL -like "refs/tags/v*") {
+            $v = $env:GITHUB_REF_NAME_VAL.TrimStart('v')
           } else {
-            $v = "${{ inputs.version }}"
+            $v = $env:INPUT_VERSION_VAL
           }
           if ($v -notmatch '^\d+\.\d+\.\d+$') {
             throw "Invalid release version '$v'. Expected MAJOR.MINOR.PATCH."
           }
-          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Install Rust (x86_64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: x86_64-pc-windows-msvc
 
       - name: Install Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -157,18 +164,24 @@ jobs:
 
       - name: Build MSVC static-CRT packages & SHA256SUMS.txt
         shell: pwsh
+        env:
+          PKG_VERSION: ${{ steps.ver.outputs.version }}
         run: |
+          $ErrorActionPreference = "Stop"
           $distDir = Join-Path $env:RUNNER_TEMP "release-dist"
           & .\scripts\package-windows.ps1 `
-            -Version "${{ steps.ver.outputs.version }}" `
+            -Version $env:PKG_VERSION `
             -OutputDir $distDir `
             -IsccPath $env:ISCC_PATH
-          "DIST_DIR=$distDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "DIST_DIR=$distDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Verify Portable ZIP parity & space-path execution
         shell: pwsh
+        env:
+          PKG_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          $v = "${{ steps.ver.outputs.version }}"
+          $ErrorActionPreference = "Stop"
+          $v = $env:PKG_VERSION
           $zip = Join-Path $env:DIST_DIR "OpenScreenRec-$v-windows-x64-portable.zip"
           $stagingExe = Join-Path $env:DIST_DIR "staging\OpenScreenRec\openscreenrec.exe"
           $extract = Join-Path $env:RUNNER_TEMP "zip verify space"
@@ -186,8 +199,11 @@ jobs:
 
       - name: Clean-runner Inno Setup install, upgrade & uninstall smoke test
         shell: pwsh
+        env:
+          PKG_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          $v = "${{ steps.ver.outputs.version }}"
+          $ErrorActionPreference = "Stop"
+          $v = $env:PKG_VERSION
           $setup = Join-Path $env:DIST_DIR "OpenScreenRec-$v-windows-x64-setup.exe"
           $installDir = Join-Path $env:LOCALAPPDATA "Programs\OpenScreenRec"
           $arpKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{9F2CA7D8-7A19-4964-9673-775455A9D847}_is1"
@@ -195,7 +211,8 @@ jobs:
           $desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) "OpenScreenRec.lnk"
 
           # 1. Fresh per-user silent install
-          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/CURRENTUSER","/SUPPRESSMSGBOXES" -Wait
+          $installProc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/CURRENTUSER","/SUPPRESSMSGBOXES" -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) { throw "Fresh install failed with exit code $($installProc.ExitCode)" }
           if (-not (Test-Path (Join-Path $installDir "openscreenrec.exe"))) { throw "Missing installed openscreenrec.exe" }
           if (-not (Test-Path (Join-Path $installDir "ui\dist\index.html"))) { throw "Missing installed ui/dist/index.html" }
           if (-not (Test-Path $startShortcut)) { throw "Missing Start Menu shortcut" }
@@ -210,7 +227,8 @@ jobs:
           Set-Content -Path (Join-Path $cfgDir "config.json") -Value '{"schema_version":99}'
           Set-Content -Path (Join-Path $recDir "keep_me.mp4") -Value 'SIMULATED_MP4'
 
-          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/CURRENTUSER","/SUPPRESSMSGBOXES" -Wait
+          $upgradeProc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/CURRENTUSER","/SUPPRESSMSGBOXES" -Wait -PassThru
+          if ($upgradeProc.ExitCode -ne 0) { throw "Upgrade install failed with exit code $($upgradeProc.ExitCode)" }
           if ((Get-Content (Join-Path $cfgDir "config.json") -Raw) -notmatch '"schema_version":99') {
             throw "Upgrade overwrote user config!"
           }
@@ -220,14 +238,15 @@ jobs:
 
           # 3. Silent uninstall must preserve config & recordings while removing app & shortcuts
           $uninstaller = (Get-ItemProperty $arpKey).UninstallString.Trim('"')
-          Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait
+          $uninstProc = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait -PassThru
+          if ($uninstProc.ExitCode -ne 0) { throw "Uninstall failed with exit code $($uninstProc.ExitCode)" }
           if (Test-Path (Join-Path $installDir "openscreenrec.exe")) { throw "Uninstaller left openscreenrec.exe behind" }
           if (Test-Path $startShortcut) { throw "Uninstaller left Start Menu shortcut behind" }
           if (-not (Test-Path (Join-Path $cfgDir "config.json"))) { throw "Default uninstall deleted config.json!" }
           if (-not (Test-Path (Join-Path $recDir "keep_me.mp4"))) { throw "Uninstall deleted user recording!" }
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: openscreenrec-windows-x64-${{ steps.ver.outputs.version }}
           path: |
@@ -247,9 +266,15 @@ jobs:
       - name: Resolve tag version
         id: ver
         shell: pwsh
+        env:
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
         run: |
-          $v = "${{ github.ref_name }}".TrimStart('v')
-          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $ErrorActionPreference = "Stop"
+          $v = $env:GITHUB_REF_NAME_VAL.TrimStart('v')
+          if ($v -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid release tag version '$v'. Expected MAJOR.MINOR.PATCH."
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Download verified artifacts
         uses: actions/download-artifact@v4
