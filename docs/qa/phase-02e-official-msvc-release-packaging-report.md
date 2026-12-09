@@ -134,9 +134,21 @@ Phase 2E audited the local Windows environment and the official Windows x64 rele
 
 ---
 
-## 16. CI Results and Artifact References
+## 16. CI Results, FFmpeg Test Dependency Fix & Artifact References
 
 - **Local Validation Workflow Created:** [.github/workflows/package-validation.yml](file:///d:/Projects/Personal%20Projects/openscreenRec/.github/workflows/package-validation.yml) (not yet committed/pushed; requires user review & push to run on `windows-latest`).
+- **Root Cause of Initial CI Test Failure:**
+  - `cargo test --workspace --locked --target x86_64-pc-windows-msvc` failed `11` tests in `crates/encoder/tests/mf_trimmer_test.rs` (`6` passed, `11` failed) at `run_ffmpeg_test_tool` (`mf_trimmer_test.rs:755`: `dev/test-only ffmpeg must be available on PATH: program not found`).
+  - Inspected `mf_trimmer_test.rs`: tests invoke `ffmpeg` (`-f lavfi`, `color=`, `testsrc2=`, `sine=`, `-filter_complex`, `-c:v libx264`, `-c:a aac`, `-f s16le`, `-f rawvideo`, `-f null -`, `-use_editlist 0`, `-itsoffset`, `-output_ts_offset`) and `ffprobe` (`-show_entries`, `-show_packets`, `-of compact`/`default`).
+- **Temporary CI-Only FFmpeg Setup Added:**
+  - **Version:** FFmpeg `9.0.2` (`essentials_build`)
+  - **Source URL:** `https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip`
+  - **Verified SHA-256 (checked against Gyan `.sha256`):** `60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba`
+  - **Isolation & Cleanup:** Downloaded into `$env:RUNNER_TEMP`, SHA-256 verified before extraction, extracted into a unique temp directory, checked for exactly one `ffmpeg.exe` + `ffprobe.exe` (both verified as Windows x64 `0x8664` PE), prepended to `$env:PATH` **only inside the test step** (never `GITHUB_PATH` or machine-wide), and removed in `finally`.
+- **Proof FFmpeg Remains Outside Shipped Packages:**
+  - `scripts/package-windows.ps1` copies only `openscreenrec.exe`, `LICENSE`, `README.txt`, and `ui/dist`, throws on any `ffmpeg|ffprobe` match in `$StagingRoot`, and rejects any FFmpeg/FFprobe DLL in both normal and delay-loaded PE import tables.
+  - `package-validation.yml` additionally asserts zero `ffmpeg|ffprobe` entries in the generated Portable ZIP and installed directory.
+- **Local vs CI Status:** Local `cargo test --workspace --locked` (GNU) passes `131/131` (including `17/17` in `mf_trimmer_test.rs`); local `--target x86_64-pc-windows-msvc` remains **BLOCKED** (`link.exe` missing); CI re-run of `package-validation.yml` is pending push & `workflow_dispatch`.
 
 ---
 

@@ -63,8 +63,80 @@ jobs:
           npm run build
           npm test
 
-      - name: Run Rust workspace tests (MSVC)
-        run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
+      - name: Run Rust workspace tests with temporary FFmpeg 9.0.2 (MSVC)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ffUrl = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip"
+          $expectedSha256 = "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba"
+          $ffZip = Join-Path $env:RUNNER_TEMP "ffmpeg-9.0.2-essentials-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT).zip"
+          $ffExtract = Join-Path $env:RUNNER_TEMP "ffmpeg-9.0.2-test-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+
+          try {
+            Write-Host "Downloading pinned FFmpeg 9.0.2 essentials archive from $ffUrl..."
+            Invoke-WebRequest -Uri $ffUrl -OutFile $ffZip -UseBasicParsing
+            $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $ffZip).Hash.ToLowerInvariant()
+            Write-Host "ffmpeg-9.0.2-essentials_build.zip SHA-256: $actualSha256"
+            if ($actualSha256 -ne $expectedSha256) {
+              throw "FFmpeg archive SHA-256 mismatch. Expected $expectedSha256, got $actualSha256."
+            }
+
+            if (Test-Path -LiteralPath $ffExtract) {
+              throw "Refusing to extract into existing directory: $ffExtract"
+            }
+            Expand-Archive -Path $ffZip -DestinationPath $ffExtract -Force
+
+            $ffmpegMatches = @(Get-ChildItem -Path $ffExtract -Filter "ffmpeg.exe" -Recurse -File)
+            if ($ffmpegMatches.Count -ne 1) {
+              throw "Expected exactly one ffmpeg.exe under $ffExtract, found $($ffmpegMatches.Count)."
+            }
+            $ffmpegExe = $ffmpegMatches[0].FullName
+            $ffmpegBin = $ffmpegMatches[0].DirectoryName
+            $ffprobeExe = Join-Path $ffmpegBin "ffprobe.exe"
+            if (-not (Test-Path -LiteralPath $ffprobeExe)) {
+              throw "Missing ffprobe.exe alongside ffmpeg.exe at $ffmpegBin"
+            }
+
+            # Verify both executables are Windows x64 PE (0x8664)
+            $peCheck = @"
+          import struct, sys
+          for path in sys.argv[1:]:
+              with open(path, 'rb') as f:
+                  data = f.read(512)
+              pe_off = struct.unpack_from('<I', data, 0x3C)[0]
+              f_off = open(path, 'rb')
+              f_off.seek(pe_off)
+              sig = f_off.read(4)
+              machine, = struct.unpack('<H', f_off.read(2))
+              f_off.close()
+              assert sig == b'PE\x00\x00', f'Invalid PE signature in {path}'
+              assert machine == 0x8664, f'Expected x64 (0x8664) for {path}, got {hex(machine)}'
+          print('FFMPEG_PE_X64_OK')
+          "@
+            & python -c $peCheck $ffmpegExe $ffprobeExe
+            if ($LASTEXITCODE -ne 0) {
+              throw "PE x64 verification failed for FFmpeg/FFprobe."
+            }
+
+            $prevPath = $env:PATH
+            $env:PATH = "$ffmpegBin;$prevPath"
+            try {
+              & ffmpeg -version
+              if ($LASTEXITCODE -ne 0) { throw "ffmpeg -version failed." }
+              & ffprobe -version
+              if ($LASTEXITCODE -ne 0) { throw "ffprobe -version failed." }
+
+              & cargo test --workspace --locked --target x86_64-pc-windows-msvc
+              if ($LASTEXITCODE -ne 0) {
+                throw "cargo test --workspace --locked --target x86_64-pc-windows-msvc failed (exit $LASTEXITCODE)."
+              }
+            } finally {
+              $env:PATH = $prevPath
+            }
+          } finally {
+            if (Test-Path -LiteralPath $ffExtract) { Remove-Item -LiteralPath $ffExtract -Recurse -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $ffZip) { Remove-Item -LiteralPath $ffZip -Force -ErrorAction SilentlyContinue }
+          }
 
       - name: Install pinned Inno Setup 7.1.1 x64 (official portable compiler)
         id: inno
@@ -149,7 +221,18 @@ jobs:
             throw "SHA256SUMS.txt mismatch for portable.zip"
           }
 
-          # Verify portable ZIP extraction in path with spaces
+          # Verify portable ZIP contains no FFmpeg/FFprobe binaries and extracts cleanly in path with spaces
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $badZipEntries = @($zipArchive.Entries | Where-Object { $_.FullName -match 'ffmpeg|ffprobe' })
+            if ($badZipEntries.Count -gt 0) {
+              throw "Forbidden FFmpeg/FFprobe entries found in portable ZIP: $($badZipEntries.FullName -join ', ')"
+            }
+          } finally {
+            $zipArchive.Dispose()
+          }
+
           $extract = Join-Path $env:RUNNER_TEMP "zip verify space"
           if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
           Expand-Archive -Path $zip -DestinationPath $extract -Force
@@ -176,6 +259,10 @@ jobs:
           $installedVerOut = (& $installedExe --version | Out-String).Trim()
           if ($installedVerOut -notmatch "(?m)^OpenScreenRec $([regex]::Escape($v))$") {
             throw "Installed --version mismatch: expected 'OpenScreenRec $v', got '$installedVerOut'"
+          }
+          $installedFf = @(Get-ChildItem -Path $installDir -Recurse -File | Where-Object { $_.Name -match 'ffmpeg|ffprobe' })
+          if ($installedFf.Count -gt 0) {
+            throw "Forbidden FFmpeg/FFprobe files found in installed directory: $($installedFf.FullName -join ', ')"
           }
 
           # Create temporary user-data sentinel files (do not overwrite existing user data)
