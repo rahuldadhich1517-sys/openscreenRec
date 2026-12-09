@@ -1,239 +1,501 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Video,
-  Camera,
-  Settings,
-  X,
-  MoreVertical,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Folder,
   Mic,
+  MicOff,
+  Pause,
+  Play,
+  Scan,
+  SlidersHorizontal,
+  Video,
+  VideoOff,
   Volume2,
-  Film,
-  Webcam,
-  AlertTriangle,
+  VolumeX,
 } from 'lucide-react';
 import { CameraCoordinatorStatus, RecordingState } from '../types';
 
-interface FloatingToolbarProps {
+export interface FloatingToolbarProps {
   onRecordClick: () => void;
+  onPauseToggle?: () => void;
   onScreenshotClick: () => void;
   onLibraryClick?: () => void;
   onSettingsClick: () => void;
   onWebcamToggle?: () => void;
+  onShowWebcamToggle?: () => void;
   onWebcamSettingsClick?: () => void;
-  onExitClick: () => void;
+  onMicToggle?: () => void;
+  onSysToggle?: () => void;
+  onExitClick?: () => void;
   micEnabled?: boolean;
   sysAudioEnabled?: boolean;
   webcamEnabled?: boolean;
+  showWebcam?: boolean;
   webcamAvailable?: boolean;
   cameraStatus?: CameraCoordinatorStatus | null;
   recordingState?: RecordingState;
 }
 
+interface TooltipBubbleProps {
+  label: string;
+  hotkey?: string;
+  alignRight?: boolean;
+}
+
+const TooltipBubble: React.FC<TooltipBubbleProps> = ({ label, hotkey, alignRight }) => (
+  <div
+    className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-50 flex items-center gap-2 whitespace-nowrap rounded-lg bg-[#F4F5F7] px-2.5 py-1.5 text-xs font-medium text-zinc-900 shadow-lg border border-zinc-200 ${
+      alignRight ? 'left-full ml-2.5' : 'right-full mr-2.5'
+    }`}
+  >
+    <span>{label}</span>
+    {hotkey && (
+      <span className="rounded bg-zinc-200/90 px-1.5 py-0.5 text-[11px] font-medium text-zinc-700">
+        {hotkey}
+      </span>
+    )}
+  </div>
+);
+
 export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
   onRecordClick,
+  onPauseToggle,
   onScreenshotClick,
   onLibraryClick,
   onSettingsClick,
   onWebcamToggle,
-  onWebcamSettingsClick,
-  onExitClick,
+  onShowWebcamToggle,
+  onMicToggle,
+  onSysToggle,
   micEnabled = true,
   sysAudioEnabled = true,
   webcamEnabled = false,
+  showWebcam = true,
   webcamAvailable = true,
   cameraStatus = null,
   recordingState = 'Idle',
 }) => {
-  const [isExpanded, setIsExpanded] = useState(false);
+  const [isCollapsed, setIsCollapsed] = useState(false);
+  const [seconds, setSeconds] = useState(0);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const [dockedLeft, setDockedLeft] = useState(false);
 
-  const isRecording = recordingState === 'Recording' || recordingState === 'Paused';
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  }>({ active: false, moved: false, startX: 0, startY: 0, origX: 0, origY: 0 });
+
+  const isRecording =
+    recordingState === 'Recording' ||
+    recordingState === 'Paused' ||
+    recordingState === 'Finalizing';
+  const isPaused = recordingState === 'Paused';
+
+  useEffect(() => {
+    if (!isRecording) {
+      setSeconds(0);
+      return;
+    }
+    if (isPaused) return;
+    const timer = setInterval(() => setSeconds((s) => s + 1), 1000);
+    return () => clearInterval(timer);
+  }, [isRecording, isPaused]);
+
+  const formatTime = (total: number) => {
+    if (total >= 3600) {
+      const hours = Math.floor(total / 3600);
+      const mins = Math.floor((total % 3600) / 60);
+      return `${hours.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}`;
+    }
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  };
+
   const camFault =
     cameraStatus?.state === 'DeviceUnavailable' ||
     cameraStatus?.state === 'PermissionDenied' ||
     cameraStatus?.state === 'Failed' ||
     (webcamEnabled && !webcamAvailable);
 
-  const camActiveDuringRecording =
-    isRecording && webcamEnabled && cameraStatus?.state === 'RecordingActive';
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const rect = containerRef.current?.getBoundingClientRect();
+    const curX = pos?.x ?? rect?.left ?? 0;
+    const curY = pos?.y ?? rect?.top ?? 0;
+    dragRef.current = {
+      active: true,
+      moved: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: curX,
+      origY: curY,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
 
-  const camReady = !isRecording && webcamEnabled && webcamAvailable && !camFault;
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active) return;
+    const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
+    if (!dragRef.current.moved && Math.abs(dx) <= 4 && Math.abs(dy) <= 4) {
+      return;
+    }
+    dragRef.current.moved = true;
+    setHoveredId(null);
 
-  const camDotColor = !webcamEnabled
-    ? 'bg-zinc-600'
-    : camFault
-    ? 'bg-amber-400 animate-pulse'
-    : camActiveDuringRecording
-    ? 'bg-emerald-400'
-    : 'bg-cyan-400';
+    const rect = containerRef.current?.getBoundingClientRect();
+    const w = rect?.width ?? 56;
+    const h = rect?.height ?? 320;
+    const maxX = Math.max(0, window.innerWidth - w);
+    const maxY = Math.max(0, window.innerHeight - h);
+    const nextX = Math.min(maxX, Math.max(0, dragRef.current.origX + dx));
+    const nextY = Math.min(maxY, Math.max(0, dragRef.current.origY + dy));
+    setPos({ x: nextX, y: nextY });
+    setDockedLeft(nextX + w / 2 < window.innerWidth / 2);
+  };
 
-  const camStatusLabel = !webcamEnabled
-    ? 'Cam Off'
-    : camFault
-    ? 'Cam Issue'
-    : isRecording
-    ? cameraStatus?.state === 'RecordingActive'
-      ? 'Cam Live'
-      : 'Cam Off'
-    : 'Cam Ready';
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active) return;
+    dragRef.current.active = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture already released
+    }
+  };
+
+  const handleGripClick = () => {
+    if (dragRef.current.moved) return;
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (rect) {
+      setDockedLeft(rect.left + rect.width / 2 < window.innerWidth / 2);
+    }
+    setHoveredId(null);
+    setIsCollapsed(true);
+  };
+
+  const positionStyle: React.CSSProperties = isCollapsed
+    ? {
+        position: 'fixed',
+        top: pos ? `${pos.y}px` : '50%',
+        transform: pos ? undefined : 'translateY(-50%)',
+        ...(dockedLeft ? { left: 0 } : { right: 0 }),
+      }
+    : pos
+    ? { position: 'fixed', left: `${pos.x}px`, top: `${pos.y}px` }
+    : { position: 'fixed', right: '14px', top: '50%', transform: 'translateY(-50%)' };
+
+  if (isCollapsed) {
+    return (
+      <div
+        ref={containerRef}
+        style={positionStyle}
+        className="z-50 select-none"
+      >
+        <button
+          type="button"
+          onClick={() => setIsCollapsed(false)}
+          aria-label="Expand Toolbar"
+          title="Expand Toolbar"
+          className={`w-6 h-[68px] bg-[#1A1D24] border border-[#2A2E39] flex flex-col items-center justify-center gap-1.5 text-zinc-400 hover:text-white shadow-xl transition-colors ${
+            dockedLeft ? 'rounded-r-xl border-l-0' : 'rounded-l-xl border-r-0'
+          }`}
+        >
+          {isRecording && (
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                isPaused ? 'bg-amber-400' : 'bg-[#E5484D]'
+              }`}
+            />
+          )}
+          {dockedLeft ? (
+            <ChevronRight className="w-4 h-4" />
+          ) : (
+            <ChevronLeft className="w-4 h-4" />
+          )}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div
-      className="fixed right-0 top-1/2 -translate-y-1/2 z-50 transition-all duration-200 select-none"
-      onMouseEnter={() => setIsExpanded(true)}
-      onMouseLeave={() => setIsExpanded(false)}
+      ref={containerRef}
+      style={positionStyle}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onMouseLeave={() => setHoveredId(null)}
+      data-testid="floating-toolbar"
+      className="z-50 w-[56px] rounded-[28px] bg-[#1A1D24]/95 backdrop-blur-md border border-[#2A2E39] py-2.5 px-2 flex flex-col items-center gap-1.5 shadow-2xl select-none cursor-grab active:cursor-grabbing"
     >
-      {!isExpanded ? (
-        // Collapsed Edge Pill (28px wide)
-        <div className="w-7 h-44 bg-zinc-900 border-l-2 border-y-2 border-cyan-500 rounded-l-lg flex flex-col items-center justify-center cursor-pointer shadow-lg hover:w-8 transition-all gap-2">
-          <MoreVertical className="w-4 h-4 text-cyan-400 opacity-80" />
-          <div className="flex flex-col gap-1 items-center">
-            <div
-              className={`w-1.5 h-1.5 rounded-full ${
-                micEnabled ? 'bg-emerald-400' : 'bg-zinc-600'
-              }`}
-            />
-            <div
-              className={`w-1.5 h-1.5 rounded-full ${
-                sysAudioEnabled ? 'bg-blue-400' : 'bg-zinc-600'
-              }`}
-            />
-            <div
-              className={`w-1.5 h-1.5 rounded-full ${camDotColor}`}
-              title={camStatusLabel}
-            />
-          </div>
-        </div>
-      ) : (
-        // Expanded Full Toolbar
-        <div className="bg-zinc-900/95 backdrop-blur-md border border-cyan-500/50 rounded-l-xl p-2.5 flex flex-col gap-2 shadow-2xl animate-in slide-in-from-right-3">
-          <button
-            onClick={onRecordClick}
-            title="Record Screen (Alt+S)"
-            className="p-2.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 hover:text-red-300 transition-colors flex items-center gap-2 group"
-          >
-            <Video className="w-5 h-5" />
-            <span className="text-xs font-medium pr-1">Record</span>
-          </button>
+      {/* Top Drag / Collapse Grip (•••) */}
+      <button
+        type="button"
+        onClick={handleGripClick}
+        onMouseEnter={() => setHoveredId('grip')}
+        aria-label="Drag to move or click to collapse"
+        className="relative w-10 h-4 flex items-center justify-center gap-1 text-zinc-500 hover:text-zinc-300 transition-colors"
+      >
+        <span className="w-[3px] h-[3px] rounded-full bg-current" />
+        <span className="w-[3px] h-[3px] rounded-full bg-current" />
+        <span className="w-[3px] h-[3px] rounded-full bg-current" />
+        {hoveredId === 'grip' && (
+          <TooltipBubble label="Drag to move · Click to tuck" alignRight={dockedLeft} />
+        )}
+      </button>
 
-          <button
-            onClick={onScreenshotClick}
-            title="Capture Screenshot"
-            className="p-2.5 rounded-lg bg-blue-500/10 hover:bg-blue-500/20 text-blue-400 hover:text-blue-300 transition-colors flex items-center gap-2 group"
-          >
-            <Camera className="w-5 h-5" />
-            <span className="text-xs font-medium pr-1">Snap</span>
-          </button>
-
-          {onLibraryClick && (
-            <button
-              onClick={onLibraryClick}
-              title="Recordings Library"
-              className="p-2.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 hover:text-amber-300 transition-colors flex items-center gap-2 group"
-            >
-              <Film className="w-5 h-5" />
-              <span className="text-xs font-medium pr-1">Library</span>
-            </button>
+      {/* Primary Action: Record (Idle) OR Timer + Pause + Stop (Recording) */}
+      {!isRecording ? (
+        <button
+          type="button"
+          onClick={onRecordClick}
+          onMouseEnter={() => setHoveredId('record')}
+          aria-label="Record"
+          className="relative w-10 h-10 rounded-full bg-[#E5484D] hover:bg-[#EF5358] flex items-center justify-center transition-colors shadow-md"
+        >
+          <span className="w-[18px] h-[18px] rounded-full border-[1.75px] border-white flex items-center justify-center">
+            <span className="w-[7px] h-[7px] rounded-full bg-white" />
+          </span>
+          {hoveredId === 'record' && (
+            <TooltipBubble label="Record" hotkey="Alt+S" alignRight={dockedLeft} />
           )}
-
-          {/* Webcam Quick Toggle (Idle) / Live Status (Recording) */}
-          <div className="flex items-center gap-1">
-            <button
-              onClick={() => {
-                if (!isRecording) {
-                  onWebcamToggle?.();
-                } else {
-                  onWebcamSettingsClick?.();
-                }
-              }}
-              title={
-                isRecording
-                  ? cameraStatus?.last_error ||
-                    `Recording live camera state: ${cameraStatus?.state || camStatusLabel}. Mid-recording changes apply next session.`
-                  : camFault
-                  ? 'Camera unavailable — click to toggle or open Webcam Settings'
-                  : webcamEnabled
-                  ? 'Webcam Ready — click to disable overlay before recording'
-                  : 'Webcam Off — click to enable overlay before recording'
-              }
-              className={`flex-1 p-2 rounded-lg transition-colors flex items-center gap-2 border ${
-                !webcamEnabled
-                  ? 'bg-zinc-900/70 border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
-                  : camFault
-                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
-                  : camActiveDuringRecording || camReady
-                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25'
-                  : 'bg-zinc-800 border-zinc-700 text-zinc-300'
-              } ${isRecording ? 'cursor-default opacity-90' : ''}`}
+        </button>
+      ) : (
+        <>
+          <div className="flex flex-col items-center py-0.5">
+            <span
+              className={`w-2 h-2 rounded-full mb-1 ${
+                isPaused ? 'bg-amber-400' : 'bg-[#E5484D] animate-pulse'
+              }`}
+            />
+            <span
+              className={`font-mono text-[11px] font-semibold tracking-tight tabular-nums ${
+                isPaused ? 'text-amber-400' : 'text-[#F87171]'
+              }`}
             >
-              {camFault ? (
-                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
-              ) : (
-                <Webcam className="w-4 h-4 shrink-0" />
-              )}
-              <span className="text-xs font-medium pr-1 truncate">{camStatusLabel}</span>
-            </button>
-            {onWebcamSettingsClick && (
-              <button
-                onClick={onWebcamSettingsClick}
-                title="Configure Webcam & Preview"
-                className="p-2 rounded-lg bg-zinc-800/80 hover:bg-zinc-700 text-zinc-400 hover:text-white transition-colors"
-              >
-                <Settings className="w-3.5 h-3.5" />
-              </button>
+              {formatTime(seconds)}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onPauseToggle}
+            onMouseEnter={() => setHoveredId('pause')}
+            aria-label={isPaused ? 'Resume' : 'Pause'}
+            className="relative w-10 h-10 rounded-xl hover:bg-[#252932] flex items-center justify-center text-zinc-200 transition-colors"
+          >
+            {isPaused ? (
+              <Play className="w-[18px] h-[18px] text-emerald-400 fill-current" />
+            ) : (
+              <Pause className="w-[18px] h-[18px] fill-current" />
             )}
-          </div>
+            {hoveredId === 'pause' && (
+              <TooltipBubble
+                label={isPaused ? 'Resume' : 'Pause'}
+                hotkey="Alt+Q"
+                alignRight={dockedLeft}
+              />
+            )}
+          </button>
 
           <button
+            type="button"
+            onClick={onRecordClick}
+            onMouseEnter={() => setHoveredId('stop')}
+            aria-label="Stop"
+            className="relative w-10 h-10 rounded-xl bg-[#E5484D] hover:bg-[#EF5358] flex items-center justify-center transition-colors shadow-md"
+          >
+            <span className="w-3 h-3 rounded-[2px] bg-white" />
+            {hoveredId === 'stop' && (
+              <TooltipBubble label="Stop" hotkey="Alt+S" alignRight={dockedLeft} />
+            )}
+          </button>
+        </>
+      )}
+
+      <div className="w-6 h-px bg-[#2A2E39] my-0.5" />
+
+      {/* Screenshot */}
+      <button
+        type="button"
+        onClick={onScreenshotClick}
+        onMouseEnter={() => setHoveredId('screenshot')}
+        aria-label="Screenshot"
+        className="relative w-10 h-10 rounded-xl hover:bg-[#252932] flex items-center justify-center text-zinc-200 hover:text-white transition-colors"
+      >
+        <Scan className="w-[18px] h-[18px]" />
+        {hoveredId === 'screenshot' && (
+          <TooltipBubble label="Screenshot" alignRight={dockedLeft} />
+        )}
+      </button>
+
+      {/* Library (Idle only) */}
+      {!isRecording && onLibraryClick && (
+        <button
+          type="button"
+          onClick={onLibraryClick}
+          onMouseEnter={() => setHoveredId('library')}
+          aria-label="Library"
+          className="relative w-10 h-10 rounded-xl hover:bg-[#252932] flex items-center justify-center text-zinc-200 hover:text-white transition-colors"
+        >
+          <Folder className="w-[18px] h-[18px]" />
+          {hoveredId === 'library' && (
+            <TooltipBubble label="Library" alignRight={dockedLeft} />
+          )}
+        </button>
+      )}
+
+      {/* Webcam ON/OFF (Recording-only capture + PiP toggle) */}
+      <button
+        type="button"
+        disabled={!isRecording}
+        onClick={() => {
+          if (isRecording) {
+            onWebcamToggle?.();
+          }
+        }}
+        onMouseEnter={() => setHoveredId('webcam')}
+        aria-label={webcamEnabled ? 'Webcam On' : 'Webcam Off'}
+        aria-pressed={webcamEnabled}
+        className={`relative w-10 h-10 rounded-xl flex items-center justify-center transition-colors ${
+          !isRecording
+            ? 'text-zinc-600 cursor-not-allowed opacity-60'
+            : camFault
+            ? 'bg-amber-500/15 text-amber-400 hover:bg-amber-500/25'
+            : webcamEnabled
+            ? 'bg-blue-500/15 text-blue-400 hover:bg-blue-500/25'
+            : 'text-zinc-500 hover:bg-[#252932] hover:text-zinc-300'
+        }`}
+      >
+        {isRecording && webcamEnabled ? (
+          <Video className="w-[18px] h-[18px]" />
+        ) : (
+          <VideoOff className="w-[18px] h-[18px]" />
+        )}
+        {hoveredId === 'webcam' && (
+          <TooltipBubble
+            label={
+              !isRecording
+                ? 'Webcam (Recording only)'
+                : camFault
+                ? 'Webcam Issue'
+                : webcamEnabled
+                ? 'Webcam On'
+                : 'Webcam Off'
+            }
+            alignRight={dockedLeft}
+          />
+        )}
+      </button>
+
+      {/* Show Webcam ON/OFF (Overlay visibility without disabling capture) */}
+      <button
+        type="button"
+        onClick={onShowWebcamToggle}
+        onMouseEnter={() => setHoveredId('showWebcam')}
+        aria-label={showWebcam ? 'Show Webcam On' : 'Show Webcam Off'}
+        aria-pressed={showWebcam}
+        className={`relative w-10 h-10 rounded-xl flex items-center justify-center transition-colors ${
+          !webcamEnabled
+            ? 'text-zinc-600 hover:bg-[#252932] hover:text-zinc-400'
+            : showWebcam
+            ? 'bg-sky-500/15 text-sky-400 hover:bg-sky-500/25'
+            : 'text-zinc-400 hover:bg-[#252932] hover:text-zinc-200'
+        }`}
+      >
+        {showWebcam ? (
+          <Eye className="w-[18px] h-[18px]" />
+        ) : (
+          <EyeOff className="w-[18px] h-[18px]" />
+        )}
+        {hoveredId === 'showWebcam' && (
+          <TooltipBubble
+            label={showWebcam ? 'Hide Overlay' : 'Show Overlay'}
+            alignRight={dockedLeft}
+          />
+        )}
+      </button>
+
+      {/* Microphone ON/OFF */}
+      <button
+        type="button"
+        onClick={onMicToggle}
+        onMouseEnter={() => setHoveredId('mic')}
+        aria-label={micEnabled ? 'Mute Mic' : 'Unmute Mic'}
+        aria-pressed={!micEnabled}
+        className={`relative w-10 h-10 rounded-xl flex items-center justify-center transition-colors ${
+          micEnabled
+            ? 'text-zinc-200 hover:bg-[#252932] hover:text-white'
+            : 'bg-red-500/15 text-red-400 hover:bg-red-500/25'
+        }`}
+      >
+        {micEnabled ? (
+          <Mic className="w-[18px] h-[18px]" />
+        ) : (
+          <MicOff className="w-[18px] h-[18px]" />
+        )}
+        {hoveredId === 'mic' && (
+          <TooltipBubble
+            label={micEnabled ? 'Mute Mic' : 'Unmute Mic'}
+            alignRight={dockedLeft}
+          />
+        )}
+      </button>
+
+      {/* System Audio ON/OFF */}
+      <button
+        type="button"
+        onClick={onSysToggle}
+        onMouseEnter={() => setHoveredId('sys')}
+        aria-label={sysAudioEnabled ? 'Mute Audio' : 'Unmute Audio'}
+        aria-pressed={!sysAudioEnabled}
+        className={`relative w-10 h-10 rounded-xl flex items-center justify-center transition-colors ${
+          sysAudioEnabled
+            ? 'text-zinc-200 hover:bg-[#252932] hover:text-white'
+            : 'bg-amber-500/15 text-amber-400 hover:bg-amber-500/25'
+        }`}
+      >
+        {sysAudioEnabled ? (
+          <Volume2 className="w-[18px] h-[18px]" />
+        ) : (
+          <VolumeX className="w-[18px] h-[18px]" />
+        )}
+        {hoveredId === 'sys' && (
+          <TooltipBubble
+            label={sysAudioEnabled ? 'Mute Audio' : 'Unmute Audio'}
+            alignRight={dockedLeft}
+          />
+        )}
+      </button>
+
+      {/* Settings (Idle only) */}
+      {!isRecording && (
+        <>
+          <div className="w-6 h-px bg-[#2A2E39] my-0.5" />
+          <button
+            type="button"
             onClick={onSettingsClick}
-            title="Settings & Audio Devices"
-            className="p-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors flex items-center gap-2 group"
+            onMouseEnter={() => setHoveredId('settings')}
+            aria-label="Settings"
+            className="relative w-10 h-10 rounded-xl hover:bg-[#252932] flex items-center justify-center text-zinc-200 hover:text-white transition-colors"
           >
-            <Settings className="w-5 h-5" />
-            <span className="text-xs font-medium pr-1">Config</span>
+            <SlidersHorizontal className="w-[18px] h-[18px]" />
+            {hoveredId === 'settings' && (
+              <TooltipBubble label="Settings" alignRight={dockedLeft} />
+            )}
           </button>
-
-          {/* Compact Audio + Camera Status Badges */}
-          <div className="flex items-center justify-around px-1 py-1 rounded bg-zinc-950/40 text-[10px] text-zinc-400">
-            <div
-              className={`flex items-center gap-1 ${
-                micEnabled ? 'text-emerald-400' : 'text-zinc-600'
-              }`}
-              title={micEnabled ? 'Mic Active' : 'Mic Off'}
-            >
-              <Mic className="w-3 h-3" />
-            </div>
-            <div
-              className={`flex items-center gap-1 ${
-                sysAudioEnabled ? 'text-blue-400' : 'text-zinc-600'
-              }`}
-              title={sysAudioEnabled ? 'System Audio Active' : 'System Audio Off'}
-            >
-              <Volume2 className="w-3 h-3" />
-            </div>
-            <div
-              className={`flex items-center gap-1 ${
-                !webcamEnabled
-                  ? 'text-zinc-600'
-                  : camFault
-                  ? 'text-amber-400'
-                  : 'text-cyan-400'
-              }`}
-              title={camStatusLabel}
-            >
-              <Webcam className="w-3 h-3" />
-            </div>
-          </div>
-
-          <hr className="border-zinc-800 my-0.5" />
-
-          <button
-            onClick={onExitClick}
-            title="Exit Application"
-            className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-500 hover:text-red-400 transition-colors flex items-center justify-center"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        </>
       )}
     </div>
   );

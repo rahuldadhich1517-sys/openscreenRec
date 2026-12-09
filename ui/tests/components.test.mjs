@@ -110,6 +110,8 @@ describe('RecordingLibrary & VideoEditorModal component rendering', () => {
       })
     );
 
+    assert.match(recordingsHtml, />Select</);
+    assert.doesNotMatch(recordingsHtml, /aria-label="Select clip_1\.mp4"/);
     assert.match(recordingsHtml, /aria-label="Trim clip_1\.mp4"/);
     assert.match(recordingsHtml, /aria-label="Trim clip_2\.mp4"/);
     assert.doesNotMatch(recordingsHtml, /aria-label="Trim clip_3\.partial\.mp4"/);
@@ -134,6 +136,8 @@ describe('RecordingLibrary & VideoEditorModal component rendering', () => {
         ],
       })
     );
+    assert.match(screenshotsHtml, />Select</);
+    assert.doesNotMatch(screenshotsHtml, /aria-label="Select shot_1\.png"/);
     assert.doesNotMatch(screenshotsHtml, /Trim \/ Edit video/);
   });
 
@@ -174,15 +178,15 @@ describe('RecordingLibrary & VideoEditorModal component rendering', () => {
       fs.readFileSync(path.resolve(uiRoot, 'package.json'), 'utf8')
     );
     const settingsSrc = fs.readFileSync(
-      path.resolve(uiRoot, 'src/components/SettingsModal.tsx'),
+      path.resolve(uiRoot, 'src/components/SettingsPage.tsx'),
       'utf8'
     );
     assert.doesNotMatch(settingsSrc, /Version:.*0\.1\.0/);
     assert.doesNotMatch(settingsSrc, /Math\.random\(\)/);
 
-    const SettingsModal = await loadTsxComponent(
-      'src/components/SettingsModal.tsx',
-      'SettingsModal'
+    const SettingsPage = await loadTsxComponent(
+      'src/components/SettingsPage.tsx',
+      'SettingsPage'
     );
     const baseConfig = {
       hotkeys: { record_toggle: 'Alt+S', pause_resume: 'Alt+Q', action_trigger: 'Alt+D' },
@@ -209,8 +213,39 @@ describe('RecordingLibrary & VideoEditorModal component rendering', () => {
       output_directory: 'C:\\Users\\Dell\\Videos\\OpenScreenRec',
     };
 
+    const videoHtml = renderToStaticMarkup(
+      React.createElement(SettingsPage, {
+        isOpen: true,
+        onClose: () => {},
+        config: baseConfig,
+        onSave: () => {},
+        initialTab: 'video',
+        appVersion: pkg.version,
+      })
+    );
+    assert.match(videoHtml, /data-testid="settings-page"/);
+    assert.doesNotMatch(videoHtml, /Back to recorder/);
+    assert.match(videoHtml, /aria-label="Switch to dark theme"/);
+    assert.match(videoHtml, /role="radiogroup"/);
+    assert.match(videoHtml, /Estimated size ≈ 45 MB per minute/);
+    assert.match(videoHtml, /Restore defaults/);
+    assert.match(videoHtml, /Save settings/);
+
+    const darkSettingsHtml = renderToStaticMarkup(
+      React.createElement(SettingsPage, {
+        isOpen: true,
+        onClose: () => {},
+        config: baseConfig,
+        onSave: () => {},
+        initialTab: 'video',
+        theme: 'dark',
+        appVersion: pkg.version,
+      })
+    );
+    assert.match(darkSettingsHtml, /aria-label="Switch to light theme"/);
+
     const generalHtml = renderToStaticMarkup(
-      React.createElement(SettingsModal, {
+      React.createElement(SettingsPage, {
         isOpen: true,
         onClose: () => {},
         config: baseConfig,
@@ -223,7 +258,7 @@ describe('RecordingLibrary & VideoEditorModal component rendering', () => {
     assert.doesNotMatch(generalHtml, /0\.1\.0/);
 
     const audioHtml = renderToStaticMarkup(
-      React.createElement(SettingsModal, {
+      React.createElement(SettingsPage, {
         isOpen: true,
         onClose: () => {},
         config: baseConfig,
@@ -234,5 +269,70 @@ describe('RecordingLibrary & VideoEditorModal component rendering', () => {
     );
     assert.match(audioHtml, /Live metering unavailable/);
     assert.match(audioHtml, /MUTED/);
+  });
+});
+
+describe('FloatingToolbar component rendering', () => {
+  it('renders Idle controls including Webcam On/Off, Show Webcam On/Off, Mic, and System Audio', async () => {
+    const FloatingToolbar = await loadTsxComponent(
+      'src/components/FloatingToolbar.tsx',
+      'FloatingToolbar'
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(FloatingToolbar, {
+        onRecordClick: () => {},
+        onScreenshotClick: () => {},
+        onLibraryClick: () => {},
+        onSettingsClick: () => {},
+        onWebcamToggle: () => {},
+        onShowWebcamToggle: () => {},
+        onMicToggle: () => {},
+        onSysToggle: () => {},
+        webcamEnabled: true,
+        showWebcam: false,
+        micEnabled: true,
+        sysAudioEnabled: false,
+        recordingState: 'Idle',
+      })
+    );
+
+    assert.match(html, /aria-label="Record"/);
+    assert.match(html, /aria-label="Screenshot"/);
+    assert.match(html, /aria-label="Library"/);
+    assert.match(html, /disabled=""[^>]*aria-label="Webcam On"|aria-label="Webcam On"[^>]*disabled=""/);
+    assert.match(html, /aria-label="Show Webcam Off"/);
+    assert.match(html, /aria-label="Mute Mic"/);
+    assert.match(html, /aria-label="Unmute Audio"/);
+    assert.match(html, /aria-label="Settings"/);
+  });
+
+  it('renders Recording state with timer, Pause, Stop, enabled Webcam toggle, and hides Library and Settings', async () => {
+    const FloatingToolbar = await loadTsxComponent(
+      'src/components/FloatingToolbar.tsx',
+      'FloatingToolbar'
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(FloatingToolbar, {
+        onRecordClick: () => {},
+        onPauseToggle: () => {},
+        onScreenshotClick: () => {},
+        onLibraryClick: () => {},
+        onSettingsClick: () => {},
+        onWebcamToggle: () => {},
+        onShowWebcamToggle: () => {},
+        webcamEnabled: true,
+        showWebcam: true,
+        recordingState: 'Recording',
+      })
+    );
+
+    assert.match(html, /00:00/);
+    assert.match(html, /aria-label="Pause"/);
+    assert.match(html, /aria-label="Stop"/);
+    assert.match(html, /aria-label="Webcam On"/);
+    assert.doesNotMatch(html, /disabled=""[^>]*aria-label="Webcam On"|aria-label="Webcam On"[^>]*disabled=""/);
+    assert.match(html, /aria-label="Show Webcam On"/);
+    assert.doesNotMatch(html, /aria-label="Library"/);
+    assert.doesNotMatch(html, /aria-label="Settings"/);
   });
 });

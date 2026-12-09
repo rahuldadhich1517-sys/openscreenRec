@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { FloatingToolbar } from './components/FloatingToolbar';
 import { RecordingBar } from './components/RecordingBar';
-import { SettingsModal, SettingsTab } from './components/SettingsModal';
+import { SettingsPage, SettingsTab } from './components/SettingsPage';
 import { RecordingLibrary } from './components/RecordingLibrary';
 import {
   AppConfig,
@@ -11,12 +11,13 @@ import {
   WebcamConfig,
   WebcamDeviceInfo,
 } from './types';
-import { Film, Sliders, X } from 'lucide-react';
+import { Film, Moon, Sliders, Sun, X } from 'lucide-react';
 import { subscribeAuthenticatedSse } from './utils/sseClient';
 import { getSessionAuthToken } from './utils/trimEditor';
 
 const DEFAULT_WEBCAM: WebcamConfig = {
   enabled: false,
+  show_overlay: true,
   device_id: undefined,
   position: 'bottom-right',
   size: 'medium',
@@ -52,7 +53,7 @@ const DEFAULT_CONFIG: AppConfig = {
     microphone_muted: false,
     system_audio_muted: false,
   },
-  output_directory: 'C:\\Users\\Dell\\Videos\\OpenScreenRec',
+  output_directory: 'Videos\\OpenScreenRec',
   webcam: DEFAULT_WEBCAM,
 };
 
@@ -75,6 +76,26 @@ export const App: React.FC = () => {
   const [appVersion, setAppVersion] = useState<string | undefined>(() =>
     (window as any).__INITIAL_DATA__?.app_version
   );
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      const saved = window.localStorage?.getItem('openscreenrec:theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'light';
+  });
+  const toggleTheme = () => {
+    setTheme((prev) => {
+      const next = prev === 'light' ? 'dark' : 'light';
+      try {
+        window.localStorage?.setItem('openscreenrec:theme', next);
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
   const isDeviceFault = false;
 
   const isDedicatedAppWindow = Boolean(
@@ -242,49 +263,82 @@ export const App: React.FC = () => {
     return webcams.some((d) => d.is_available);
   })();
 
-  return (
-    <div className={`min-h-screen ${isDedicatedAppWindow ? 'bg-zinc-950 flex flex-col' : 'bg-transparent overflow-hidden'} text-white font-sans antialiased select-none`}>
-      {/* If dedicated app window: Header Tab Switcher Bar */}
-      {isDedicatedAppWindow && (
-        <div className="flex items-center justify-between px-6 py-2.5 bg-zinc-900 border-b border-zinc-800">
-          <div className="flex items-center space-x-1 bg-zinc-950 p-1 rounded-lg border border-zinc-800">
-            <button
-              onClick={() => setActiveTab('library')}
-              className={`flex items-center space-x-2 px-4 py-1.5 rounded-md text-xs font-semibold transition-all ${
-                activeTab === 'library'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <Film className="w-4 h-4" />
-              <span>Recordings Library</span>
-            </button>
-            <button
-              onClick={() => setActiveTab('settings')}
-              className={`flex items-center space-x-2 px-4 py-1.5 rounded-md text-xs font-semibold transition-all ${
-                activeTab === 'settings'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <Sliders className="w-4 h-4" />
-              <span>Settings</span>
-            </button>
-          </div>
+  const isDarkTheme = theme === 'dark';
 
-          <button
-            onClick={handleCloseWindow}
-            className="p-1.5 text-zinc-400 hover:text-white rounded-md hover:bg-zinc-800 transition-colors"
-            title="Close"
-          >
-            <X className="w-4 h-4" />
-          </button>
+  return (
+    <div
+      className={`${
+        isDedicatedAppWindow
+          ? isDarkTheme
+            ? 'h-screen overflow-hidden bg-[#0a0a0a] text-neutral-100 flex flex-col'
+            : 'h-screen overflow-hidden bg-white text-neutral-950 flex flex-col'
+          : 'min-h-screen bg-transparent text-white overflow-hidden'
+      } font-sans antialiased select-none`}
+    >
+      {/* If dedicated app window: Fixed Top Navigation Bar across both Library and Settings */}
+      {isDedicatedAppWindow && (
+        <div
+          className={`flex items-center justify-between px-6 py-2.5 border-b shrink-0 ${
+            isDarkTheme ? 'bg-[#111111] border-[#262626]' : 'bg-neutral-50 border-neutral-200'
+          }`}
+        >
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={isDarkTheme ? 'Switch to light theme' : 'Switch to dark theme'}
+              title={isDarkTheme ? 'Switch to light theme' : 'Switch to dark theme'}
+              className={`p-2 rounded-lg border transition-colors ${
+                isDarkTheme
+                  ? 'bg-[#171717] border-[#262626] text-neutral-100 hover:bg-[#222222]'
+                  : 'bg-white border-neutral-200 text-neutral-900 hover:bg-neutral-100'
+              }`}
+            >
+              {isDarkTheme ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            <div
+              className={`flex items-center space-x-1 p-1 rounded-lg border ${
+                isDarkTheme ? 'bg-[#0a0a0a] border-[#262626]' : 'bg-white border-neutral-200'
+              }`}
+            >
+              <button
+                onClick={() => setActiveTab('library')}
+                className={`flex items-center space-x-2 px-4 py-1.5 rounded-md text-xs font-semibold transition-all ${
+                  activeTab === 'library'
+                    ? isDarkTheme
+                      ? 'bg-white text-neutral-950 shadow'
+                      : 'bg-neutral-950 text-white shadow'
+                    : isDarkTheme
+                    ? 'text-neutral-400 hover:text-neutral-100'
+                    : 'text-neutral-600 hover:text-neutral-950'
+                }`}
+              >
+                <Film className="w-4 h-4" />
+                <span>Recordings Library</span>
+              </button>
+              <button
+                onClick={() => setActiveTab('settings')}
+                className={`flex items-center space-x-2 px-4 py-1.5 rounded-md text-xs font-semibold transition-all ${
+                  activeTab === 'settings'
+                    ? isDarkTheme
+                      ? 'bg-white text-neutral-950 shadow'
+                      : 'bg-neutral-950 text-white shadow'
+                    : isDarkTheme
+                    ? 'text-neutral-400 hover:text-neutral-100'
+                    : 'text-neutral-600 hover:text-neutral-950'
+                }`}
+              >
+                <Sliders className="w-4 h-4" />
+                <span>Settings</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
       {/* Dedicated App Window Content */}
       {isDedicatedAppWindow && (
-        <div className="flex-1 overflow-hidden flex flex-col">
+        <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
           {activeTab === 'library' ? (
             <RecordingLibrary
               outputDirectory={config.output_directory}
@@ -292,22 +346,24 @@ export const App: React.FC = () => {
               recordingState={state}
               onClose={handleCloseWindow}
               onOpenSettings={() => setActiveTab('settings')}
+              theme={theme}
+              onToggleTheme={toggleTheme}
             />
           ) : (
-            <div className="flex-1 overflow-y-auto flex items-center justify-center p-6">
-              <SettingsModal
-                isOpen={true}
-                onClose={handleCloseWindow}
-                config={config}
-                onSave={handleSaveSettings}
-                mics={mics}
-                playbacks={playbacks}
-                initialTab={settingsSubTab}
-                externalCameraStatus={cameraStatus}
-                recordingState={state}
-                appVersion={appVersion}
-              />
-            </div>
+            <SettingsPage
+              isOpen={true}
+              onClose={handleCloseWindow}
+              config={config}
+              onSave={handleSaveSettings}
+              mics={mics}
+              playbacks={playbacks}
+              initialTab={settingsSubTab}
+              externalCameraStatus={cameraStatus}
+              recordingState={state}
+              appVersion={appVersion}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+            />
           )}
         </div>
       )}
@@ -316,6 +372,7 @@ export const App: React.FC = () => {
       {!isDedicatedAppWindow && (
         <FloatingToolbar
           onRecordClick={() => setState(state === 'Idle' ? 'Recording' : 'Idle')}
+          onPauseToggle={() => setState(state === 'Paused' ? 'Recording' : 'Paused')}
           onScreenshotClick={() => console.log('Screenshot clicked')}
           onLibraryClick={() => {
             setActiveTab('library');
@@ -332,17 +389,42 @@ export const App: React.FC = () => {
             setIsModalOpen(true);
           }}
           onWebcamToggle={() => {
-            if (state !== 'Idle') return;
+            if (state === 'Idle') return;
+            const cur = config.webcam ?? DEFAULT_WEBCAM;
+            const nextEnabled = !cur.enabled;
+            handleSaveSettings({
+              ...config,
+              webcam: {
+                ...cur,
+                enabled: nextEnabled,
+                show_overlay: nextEnabled ? true : cur.show_overlay,
+              },
+            });
+          }}
+          onShowWebcamToggle={() => {
             const cur = config.webcam ?? DEFAULT_WEBCAM;
             handleSaveSettings({
               ...config,
-              webcam: { ...cur, enabled: !cur.enabled },
+              webcam: { ...cur, show_overlay: !(cur.show_overlay ?? true) },
             });
           }}
+          onMicToggle={() =>
+            handleSaveSettings({
+              ...config,
+              audio: { ...config.audio, microphone_muted: !config.audio.microphone_muted },
+            })
+          }
+          onSysToggle={() =>
+            handleSaveSettings({
+              ...config,
+              audio: { ...config.audio, system_audio_muted: !config.audio.system_audio_muted },
+            })
+          }
           onExitClick={() => console.log('Exit requested')}
           micEnabled={config.audio.record_microphone && !config.audio.microphone_muted}
           sysAudioEnabled={config.audio.record_system_audio && !config.audio.system_audio_muted}
           webcamEnabled={webcamEnabled}
+          showWebcam={config.webcam?.show_overlay ?? true}
           webcamAvailable={webcamAvailable}
           cameraStatus={cameraStatus}
           recordingState={state}
@@ -375,16 +457,38 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Overlay Modal for Non-Dedicated Mode */}
-      {!isDedicatedAppWindow && isModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
-          <div className="w-full max-w-4xl max-h-[85vh] bg-zinc-950 border border-zinc-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col">
-            <div className="flex items-center justify-between px-6 py-2.5 bg-zinc-900 border-b border-zinc-800">
-              <div className="flex items-center space-x-1 bg-zinc-950 p-1 rounded-lg border border-zinc-800">
+      {/* Full-Page Settings View for Non-Dedicated Mode */}
+      {!isDedicatedAppWindow && isModalOpen && activeTab === 'settings' && (
+        <div className="fixed inset-0 z-50 flex flex-col">
+          <div
+            className={`flex items-center justify-between px-6 py-2.5 border-b shrink-0 ${
+              isDarkTheme ? 'bg-[#111111] border-[#262626]' : 'bg-neutral-50 border-neutral-200'
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label={isDarkTheme ? 'Switch to light theme' : 'Switch to dark theme'}
+                className={`p-1.5 rounded-lg border transition-colors ${
+                  isDarkTheme
+                    ? 'bg-[#171717] border-[#262626] text-neutral-100 hover:bg-[#222222]'
+                    : 'bg-white border-neutral-200 text-neutral-900 hover:bg-neutral-100'
+                }`}
+              >
+                {isDarkTheme ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              </button>
+              <div
+                className={`flex items-center space-x-1 p-1 rounded-lg border ${
+                  isDarkTheme ? 'bg-[#0a0a0a] border-[#262626]' : 'bg-white border-neutral-200'
+                }`}
+              >
                 <button
                   onClick={() => setActiveTab('library')}
                   className={`flex items-center space-x-2 px-3 py-1 rounded text-xs font-semibold ${
-                    activeTab === 'library' ? 'bg-blue-600 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                    isDarkTheme
+                      ? 'text-neutral-400 hover:text-neutral-100'
+                      : 'text-neutral-600 hover:text-neutral-950'
                   }`}
                 >
                   <Film className="w-3.5 h-3.5" />
@@ -393,47 +497,121 @@ export const App: React.FC = () => {
                 <button
                   onClick={() => setActiveTab('settings')}
                   className={`flex items-center space-x-2 px-3 py-1 rounded text-xs font-semibold ${
-                    activeTab === 'settings' ? 'bg-blue-600 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                    isDarkTheme ? 'bg-white text-neutral-950' : 'bg-neutral-950 text-white'
                   }`}
                 >
                   <Sliders className="w-3.5 h-3.5" />
                   <span>Settings</span>
                 </button>
               </div>
+            </div>
+            <button
+              onClick={() => setIsModalOpen(false)}
+              className={`p-1.5 rounded-md ${
+                isDarkTheme
+                  ? 'text-neutral-400 hover:text-white hover:bg-[#222222]'
+                  : 'text-neutral-500 hover:text-neutral-950 hover:bg-neutral-200'
+              }`}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex-1 min-h-0 flex flex-col">
+            <SettingsPage
+              isOpen={true}
+              onClose={() => setIsModalOpen(false)}
+              config={config}
+              onSave={handleSaveSettings}
+              mics={mics}
+              playbacks={playbacks}
+              initialTab={settingsSubTab}
+              externalCameraStatus={cameraStatus}
+              recordingState={state}
+              appVersion={appVersion}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Library Overlay for Non-Dedicated Mode */}
+      {!isDedicatedAppWindow && isModalOpen && activeTab === 'library' && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+          <div
+            className={`w-full max-w-4xl max-h-[85vh] border rounded-2xl overflow-hidden shadow-2xl flex flex-col ${
+              isDarkTheme ? 'bg-[#0a0a0a] border-[#262626]' : 'bg-white border-neutral-200'
+            }`}
+          >
+            <div
+              className={`flex items-center justify-between px-6 py-2.5 border-b ${
+                isDarkTheme ? 'bg-[#111111] border-[#262626]' : 'bg-neutral-50 border-neutral-200'
+              }`}
+            >
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={toggleTheme}
+                  aria-label={isDarkTheme ? 'Switch to light theme' : 'Switch to dark theme'}
+                  title={isDarkTheme ? 'Switch to light theme' : 'Switch to dark theme'}
+                  className={`p-1.5 rounded-lg border transition-colors ${
+                    isDarkTheme
+                      ? 'bg-[#171717] border-[#262626] text-neutral-100 hover:bg-[#222222]'
+                      : 'bg-white border-neutral-200 text-neutral-900 hover:bg-neutral-100'
+                  }`}
+                >
+                  {isDarkTheme ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                </button>
+                <div
+                  className={`flex items-center space-x-1 p-1 rounded-lg border ${
+                    isDarkTheme ? 'bg-[#0a0a0a] border-[#262626]' : 'bg-white border-neutral-200'
+                  }`}
+                >
+                  <button
+                    onClick={() => setActiveTab('library')}
+                    className={`flex items-center space-x-2 px-3 py-1 rounded text-xs font-semibold ${
+                      isDarkTheme ? 'bg-white text-neutral-950' : 'bg-neutral-950 text-white'
+                    }`}
+                  >
+                    <Film className="w-3.5 h-3.5" />
+                    <span>Library</span>
+                  </button>
+                  <button
+                    onClick={() => setActiveTab('settings')}
+                    className={`flex items-center space-x-2 px-3 py-1 rounded text-xs font-semibold ${
+                      isDarkTheme
+                        ? 'text-neutral-400 hover:text-neutral-100'
+                        : 'text-neutral-600 hover:text-neutral-950'
+                    }`}
+                  >
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>Settings</span>
+                  </button>
+                </div>
+              </div>
 
               <button
                 onClick={() => setIsModalOpen(false)}
-                className="p-1.5 text-zinc-400 hover:text-white rounded-md hover:bg-zinc-800"
+                className={`p-1.5 rounded-md ${
+                  isDarkTheme
+                    ? 'text-neutral-400 hover:text-white hover:bg-[#222222]'
+                    : 'text-neutral-500 hover:text-neutral-950 hover:bg-neutral-200'
+                }`}
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-hidden flex flex-col">
-              {activeTab === 'library' ? (
-                <RecordingLibrary
-                  outputDirectory={config.output_directory}
-                  encoderMode={config.video.encoder_mode}
-                  recordingState={state}
-                  onClose={() => setIsModalOpen(false)}
-                  onOpenSettings={() => setActiveTab('settings')}
-                />
-              ) : (
-                <div className="flex-1 overflow-y-auto p-4 flex items-center justify-center">
-                  <SettingsModal
-                    isOpen={true}
-                    onClose={() => setIsModalOpen(false)}
-                    config={config}
-                    onSave={handleSaveSettings}
-                    mics={mics}
-                    playbacks={playbacks}
-                    initialTab={settingsSubTab}
-                    externalCameraStatus={cameraStatus}
-                    recordingState={state}
-                    appVersion={appVersion}
-                  />
-                </div>
-              )}
+            <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+              <RecordingLibrary
+                outputDirectory={config.output_directory}
+                encoderMode={config.video.encoder_mode}
+                recordingState={state}
+                onClose={() => setIsModalOpen(false)}
+                onOpenSettings={() => setActiveTab('settings')}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+              />
             </div>
           </div>
         </div>

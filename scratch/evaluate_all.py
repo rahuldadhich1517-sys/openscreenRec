@@ -3,7 +3,9 @@ import subprocess
 import json
 import glob
 
-videos_dir = r"C:\Users\Dell\Videos\OpenScreenRec"
+import os
+
+videos_dir = os.path.join(os.path.expanduser("~"), "Videos", "OpenScreenRec")
 
 def run_ffprobe(filepath):
     cmd = [

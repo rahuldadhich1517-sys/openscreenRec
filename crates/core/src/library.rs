@@ -1558,7 +1558,10 @@ mod tests {
 
     #[test]
     fn test_scan_real_recordings() {
-        let real_dir = PathBuf::from(r"C:\Users\Dell\Videos\OpenScreenRec");
+        let Some(user_profile) = std::env::var_os("USERPROFILE") else {
+            return;
+        };
+        let real_dir = PathBuf::from(user_profile).join("Videos").join("OpenScreenRec");
         if real_dir.exists() {
             let items = scan_recordings(&real_dir).expect("Should scan recordings");
             println!("Found {} valid MP4 recordings in {:?}", items.len(), real_dir);

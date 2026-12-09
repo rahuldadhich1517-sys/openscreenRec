@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 mod recording;
 mod clock_audit;
@@ -1055,6 +1055,8 @@ fn run_app(args: &[String], _cli_mode: bool) -> Result<(), Box<dyn std::error::E
     // 5. Initialize Desktop Shell (Floating Toolbar & System Tray), Camera Coordinator, and Settings Window
     let desktop_shell = DesktopShell::new()?;
     let camera_coordinator = screenrec_capture::CameraSessionCoordinator::new();
+    desktop_shell.set_camera_coordinator(camera_coordinator.clone());
+    desktop_shell.update_webcam_config(config.webcam.clone());
     let settings_window = SettingsWindow::new_with_coordinator(camera_coordinator.clone());
     settings_window.update_config_snapshot(&config);
     let cleaned_stale = settings_window.cleanup_stale_partial_exports();
@@ -1098,6 +1100,7 @@ fn run_app(args: &[String], _cli_mode: bool) -> Result<(), Box<dyn std::error::E
                         rec.set_sys_muted(config.audio.system_audio_muted);
                         rec.set_mic_volume(config.audio.microphone_gain);
                         rec.set_sys_volume(config.audio.system_audio_gain);
+                        rec.set_show_webcam(config.webcam.show_overlay);
                     }
                     desktop_shell.update_status(
                         is_rec,
@@ -1147,15 +1150,37 @@ fn run_app(args: &[String], _cli_mode: bool) -> Result<(), Box<dyn std::error::E
                             settings_window.open_or_focus_webcam(payload);
                         }
                         ShellAction::ToggleWebcam => {
-                            if state_machine.state() != RecordingState::Idle {
-                                println!("[ShellAction] Webcam toggle ignored while recording is active");
+                            if state_machine.state() == RecordingState::Idle {
+                                println!("[ShellAction] Webcam toggle ignored while Idle (recording-only control)");
                             } else {
-                                config.webcam.enabled = !config.webcam.enabled;
+                                let target = !config.webcam.enabled;
+                                let actual = if let Some(ref rec) = active_recording {
+                                    rec.set_webcam_enabled(target, &config.webcam)
+                                } else {
+                                    false
+                                };
+                                config.webcam.enabled = actual;
+                                if actual {
+                                    config.webcam.show_overlay = true;
+                                }
                                 let _ = config.save();
                                 settings_window.update_config_snapshot(&config);
-                                sync_shell_webcam_status(&desktop_shell, &config, &camera_coordinator, false);
-                                println!("[ShellAction] Webcam overlay toggled -> enabled={}", config.webcam.enabled);
+                                sync_shell_webcam_status(&desktop_shell, &config, &camera_coordinator, true);
+                                println!(
+                                    "[ShellAction] Live webcam + PiP toggled while recording -> enabled={}, show_overlay={}",
+                                    config.webcam.enabled, config.webcam.show_overlay
+                                );
                             }
+                        }
+                        ShellAction::ToggleShowWebcam => {
+                            config.webcam.show_overlay = !config.webcam.show_overlay;
+                            let _ = config.save();
+                            settings_window.update_config_snapshot(&config);
+                            desktop_shell.update_show_webcam(config.webcam.show_overlay);
+                            if let Some(ref rec) = active_recording {
+                                rec.set_show_webcam(config.webcam.show_overlay);
+                            }
+                            println!("[ShellAction] Show webcam overlay toggled -> show_overlay={}", config.webcam.show_overlay);
                         }
                         ShellAction::ToggleMicMute => {
                             let is_rec = matches!(state_machine.state(), RecordingState::Recording | RecordingState::Paused);
@@ -1374,6 +1399,7 @@ fn sync_shell_webcam_status(
     coordinator: &screenrec_capture::CameraSessionCoordinator,
     is_recording: bool,
 ) {
+    desktop_shell.update_webcam_config(config.webcam.clone());
     let st = coordinator.status();
     if is_recording {
         let fault = matches!(
@@ -3402,6 +3428,7 @@ fn run_webcam_record_verification_suite(config: &AppConfig) -> Result<(), Box<dy
     let p2 = out_dir.join("p7_s4_test2_circle_br.mp4");
     let wc2 = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: None,
         position: WebcamPosition::BottomRight,
         size: WebcamSize::Medium,
@@ -3466,6 +3493,7 @@ fn run_webcam_record_verification_suite(config: &AppConfig) -> Result<(), Box<dy
     let p3 = out_dir.join("p7_s4_test3_rect_tl_mirrored_360p.mp4");
     let wc3 = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: None,
         position: WebcamPosition::TopLeft,
         size: WebcamSize::Small,
@@ -3521,6 +3549,7 @@ fn run_webcam_record_verification_suite(config: &AppConfig) -> Result<(), Box<dy
         Some(audio_cfg.clone()),
         WebcamConfig {
             enabled: true,
+            show_overlay: true,
             device_id: None,
             position: WebcamPosition::BottomLeft,
             size: WebcamSize::Large,
@@ -3549,6 +3578,7 @@ fn run_webcam_record_verification_suite(config: &AppConfig) -> Result<(), Box<dy
         Some(audio_cfg.clone()),
         WebcamConfig {
             enabled: true,
+            show_overlay: true,
             device_id: None,
             position: WebcamPosition::TopRight,
             size: WebcamSize::Medium,
@@ -3585,6 +3615,7 @@ fn run_webcam_record_verification_suite(config: &AppConfig) -> Result<(), Box<dy
         Some(audio_cfg.clone()),
         WebcamConfig {
             enabled: true,
+            show_overlay: true,
             device_id: Some("\\\\?\\usb#vid_dead&pid_beef#non_existent_cam".to_string()),
             position: WebcamPosition::BottomRight,
             size: WebcamSize::Medium,
@@ -3632,6 +3663,7 @@ fn run_webcam_record_verification_suite(config: &AppConfig) -> Result<(), Box<dy
         Some(audio_cfg),
         WebcamConfig {
             enabled: true,
+            show_overlay: true,
             device_id: None,
             position: WebcamPosition::BottomRight,
             size: WebcamSize::Medium,
@@ -3733,6 +3765,7 @@ fn run_isolated_bench_step41(config: &AppConfig, mode: &str, secs: u64) -> Resul
     let webcam_cfg = if webcam_enabled {
         WebcamConfig {
             enabled: true,
+            show_overlay: true,
             device_id: None,
             position: WebcamPosition::BottomRight,
             size: WebcamSize::Medium,
@@ -3947,6 +3980,7 @@ fn run_webcam_step5_ui_verification_suite(config: &AppConfig) -> Result<(), Box<
     let mut bad_cfg = config.clone();
     bad_cfg.webcam = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: Some("bad_device_id".to_string()),
         position: WebcamPosition::TopLeft,
         size: WebcamSize::Large,
@@ -3962,6 +3996,7 @@ fn run_webcam_step5_ui_verification_suite(config: &AppConfig) -> Result<(), Box<
 
     let saved_wc = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: Some(cam_id.clone()),
         position: WebcamPosition::TopLeft,
         size: WebcamSize::Large,
@@ -4177,6 +4212,7 @@ fn run_webcam_step6_stress_suite(config: &AppConfig) -> Result<(), Box<dyn std::
 
     let wc_enabled = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: None,
         position: WebcamPosition::BottomRight,
         size: WebcamSize::Medium,
@@ -4454,9 +4490,7 @@ fn run_webcam_step6_matrix_suite(config: &AppConfig) -> Result<(), Box<dyn std::
     println!("=========================================================================");
 
     let out_dir = &config.output_directory;
-    let frames_dir = PathBuf::from(
-        r"C:\Users\Dell\.gemini\antigravity-cli\brain\a44ce444-32bb-4655-ac00-706e45a1bdd\scratch\step6_frames",
-    );
+    let frames_dir = std::env::temp_dir().join("openscreenrec_step6_frames");
     let _ = std::fs::create_dir_all(&frames_dir);
 
     let coord = CameraSessionCoordinator::new();
@@ -4520,6 +4554,7 @@ fn run_webcam_step6_matrix_suite(config: &AppConfig) -> Result<(), Box<dyn std::
 
         let wc = WebcamConfig {
             enabled: true,
+            show_overlay: true,
             device_id: None,
             position: c.pos,
             size: c.size,
@@ -4564,6 +4599,7 @@ fn run_webcam_step6_matrix_suite(config: &AppConfig) -> Result<(), Box<dyn std::
     v30.encoder_mode = EncoderMode::Auto;
     let wc_std = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: None,
         position: WebcamPosition::BottomRight,
         size: WebcamSize::Medium,

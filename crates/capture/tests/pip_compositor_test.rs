@@ -140,6 +140,7 @@ fn test_pip_compositor_circle_overlay_and_center_crop() {
 
     let config = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: None,
         position: WebcamPosition::BottomRight,
         size: WebcamSize::Medium, // 24% of 720 = 173 px
@@ -190,6 +191,7 @@ fn test_pip_compositor_rounded_rect_corners_and_sizes() {
     for (pos, size, sample_x, sample_y) in cases {
         let config = WebcamConfig {
             enabled: true,
+            show_overlay: true,
             device_id: None,
             position: pos,
             size,
@@ -209,7 +211,7 @@ fn test_pip_compositor_rounded_rect_corners_and_sizes() {
     // Exact bounding box corner is (18, 18). With corner radius 23px, pixel (19, 19) is outside the rounded shape -> untouched Gray desktop!
     let px_rounded_corner = read_pixel(&d3d11, &compositor.composite_frame(
         &desktop, out_w, out_h, Some(&cam_frame),
-        &WebcamConfig { enabled: true, device_id: None, position: WebcamPosition::TopLeft, size: WebcamSize::Large, shape: WebcamShape::RoundedRect, mirror: false }
+        &WebcamConfig { enabled: true, show_overlay: true, device_id: None, position: WebcamPosition::TopLeft, size: WebcamSize::Large, shape: WebcamShape::RoundedRect, mirror: false }
     ).unwrap(), 19, 19);
     assert_eq!(px_rounded_corner, [100, 100, 100, 255], "Rounded rect outer corner pixel must remain Gray desktop");
 }
@@ -234,6 +236,7 @@ fn test_pip_compositor_horizontal_mirroring() {
     // 1. Without Mirror (mirror = false)
     let config_normal = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: None,
         position: WebcamPosition::BottomRight,
         size: WebcamSize::Medium,
@@ -310,6 +313,7 @@ fn test_pip_compositor_freshness_gating_and_dedup_uploads() {
 
     let config = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: None,
         position: WebcamPosition::BottomRight,
         size: WebcamSize::Medium,
@@ -441,6 +445,7 @@ fn test_pip_compositor_gpu_performance_benchmarks() {
 
     let config = WebcamConfig {
         enabled: true,
+        show_overlay: true,
         device_id: None,
         position: WebcamPosition::BottomRight,
         size: WebcamSize::Medium,

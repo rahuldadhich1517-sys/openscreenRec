@@ -350,6 +350,8 @@ impl Default for WebcamShape {
 pub struct WebcamConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_overlay: bool,
     #[serde(default)]
     pub device_id: Option<String>,
     #[serde(default)]
@@ -366,6 +368,7 @@ impl Default for WebcamConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            show_overlay: true,
             device_id: None,
             position: WebcamPosition::BottomRight,
             size: WebcamSize::Medium,

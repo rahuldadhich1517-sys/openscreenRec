@@ -473,8 +473,11 @@ struct VideoFrameSubmitter<'a> {
     min_frame_interval_100ns: i64,
     in_width: u32,
     in_height: u32,
+    d3d11: &'a Arc<D3D11Context>,
     webcam_config: &'a WebcamConfig,
-    webcam_reader: Option<&'a WebcamReaderHandle>,
+    webcam_enabled_live: &'a AtomicBool,
+    show_webcam: &'a AtomicBool,
+    live_webcam_reader: &'a Arc<std::sync::Mutex<Option<WebcamReaderHandle>>>,
     pip_compositor: &'a mut Option<PipCompositor>,
     first_ts: &'a mut Option<i64>,
     last_written_pts: &'a mut Option<i64>,
@@ -542,13 +545,33 @@ impl<'a> VideoFrameSubmitter<'a> {
             None => false,
         };
 
-        let cam_frame = self
-            .webcam_reader
+        let cam_enabled = self.webcam_enabled_live.load(Ordering::Acquire);
+        let overlay_visible = self.show_webcam.load(Ordering::Acquire);
+
+        if cam_enabled && self.pip_compositor.is_none() {
+            if let Ok(comp) = PipCompositor::new(self.d3d11.clone(), self.in_width, self.in_height) {
+                println!(
+                    "[Webcam] GPU PipCompositor lazily activated mid-recording: {}x{}",
+                    self.in_width, self.in_height
+                );
+                *self.pip_compositor = Some(comp);
+            }
+        }
+
+        let reader_opt = if cam_enabled && overlay_visible {
+            self.live_webcam_reader.lock().ok().and_then(|g| g.clone())
+        } else {
+            None
+        };
+        let cam_frame = reader_opt
+            .as_ref()
             .and_then(|r| r.latest_frame())
             .filter(|cf| !self.is_in_paused_interval(cf.qpc_receipt_100ns));
 
         if let Some(ref mut compositor) = self.pip_compositor {
             let prev_uploads = compositor.stats().webcam_uploads;
+            let mut effective_wc = self.webcam_config.clone();
+            effective_wc.enabled = cam_enabled && overlay_visible;
 
             let comp_start = Instant::now();
             match compositor.composite_frame_with_qpc(
@@ -556,7 +579,7 @@ impl<'a> VideoFrameSubmitter<'a> {
                 self.in_width,
                 self.in_height,
                 cam_frame.as_deref(),
-                self.webcam_config,
+                &effective_wc,
                 Some(raw_ts),
                 false,
             ) {
@@ -620,6 +643,9 @@ pub struct ActiveRecording {
     webcam_session: Option<WebcamCaptureSession>,
     webcam_coordinator: Option<Arc<CameraSessionCoordinator>>,
     webcam_enabled: bool,
+    webcam_enabled_live: Arc<AtomicBool>,
+    show_webcam: Arc<AtomicBool>,
+    live_webcam_reader: Arc<std::sync::Mutex<Option<WebcamReaderHandle>>>,
     webcam_device_name: Option<String>,
     webcam_startup_error: Option<String>,
 }
@@ -1009,6 +1035,12 @@ impl ActiveRecording {
         }
 
         let webcam_enabled_flag = webcam_config.enabled;
+        let webcam_enabled_live = Arc::new(AtomicBool::new(webcam_config.enabled));
+        let webcam_enabled_live_clone = Arc::clone(&webcam_enabled_live);
+        let show_webcam = Arc::new(AtomicBool::new(webcam_config.show_overlay));
+        let show_webcam_clone = Arc::clone(&show_webcam);
+        let live_webcam_reader = Arc::new(std::sync::Mutex::new(webcam_reader_opt.clone()));
+        let live_webcam_reader_clone = Arc::clone(&live_webcam_reader);
         let webcam_config_clone = webcam_config.clone();
         let webcam_device_name_clone = webcam_device_name.clone();
         let webcam_startup_error_clone = webcam_startup_error.clone();
@@ -1129,8 +1161,11 @@ impl ActiveRecording {
                     min_frame_interval_100ns,
                     in_width,
                     in_height,
+                    d3d11: &d3d11,
                     webcam_config: &webcam_config_clone,
-                    webcam_reader: webcam_reader_clone.as_ref(),
+                    webcam_enabled_live: &webcam_enabled_live_clone,
+                    show_webcam: &show_webcam_clone,
+                    live_webcam_reader: &live_webcam_reader_clone,
                     pip_compositor: &mut pip_compositor,
                     first_ts: &mut first_ts,
                     last_written_pts: &mut last_written_pts,
@@ -1581,6 +1616,9 @@ impl ActiveRecording {
             webcam_session: webcam_session_opt,
             webcam_coordinator: camera_coordinator,
             webcam_enabled: webcam_config.enabled,
+            webcam_enabled_live,
+            show_webcam,
+            live_webcam_reader,
             webcam_device_name,
             webcam_startup_error,
         })
@@ -1710,6 +1748,53 @@ impl ActiveRecording {
     pub fn set_sys_volume(&self, vol: f32) {
         if let Some(ref a) = self.audio_subsystem {
             a.set_sys_volume(vol);
+        }
+    }
+
+    pub fn set_show_webcam(&self, show: bool) {
+        self.show_webcam.store(show, Ordering::Release);
+    }
+
+    pub fn set_webcam_enabled(&self, enabled: bool, config: &WebcamConfig) -> bool {
+        if enabled {
+            let already_has_reader = self
+                .live_webcam_reader
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            if already_has_reader {
+                self.webcam_enabled_live.store(true, Ordering::Release);
+                self.show_webcam.store(true, Ordering::Release);
+                return true;
+            }
+            if let Some(ref coord) = self.webcam_coordinator {
+                let acq = coord.acquire_for_recording(
+                    config.device_id.as_deref(),
+                    None,
+                    None,
+                    None,
+                );
+                if let Some(reader) = acq.reader {
+                    if let Ok(mut g) = self.live_webcam_reader.lock() {
+                        *g = Some(reader);
+                    }
+                    self.webcam_enabled_live.store(true, Ordering::Release);
+                    self.show_webcam.store(true, Ordering::Release);
+                    return true;
+                } else if let Some(err) = acq.startup_error {
+                    eprintln!("[Webcam] Failed to enable webcam mid-recording: {}", err);
+                }
+            }
+            false
+        } else {
+            self.webcam_enabled_live.store(false, Ordering::Release);
+            if let Ok(mut g) = self.live_webcam_reader.lock() {
+                *g = None;
+            }
+            if let Some(ref coord) = self.webcam_coordinator {
+                coord.release_recording();
+            }
+            false
         }
     }
 

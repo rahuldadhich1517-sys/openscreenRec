@@ -858,6 +858,12 @@ impl CameraSessionCoordinator {
             .filter(|a| a.owner == CameraOwner::Recording)
             .map(|a| (a.reader.stats(), a.reader.state()))
     }
+
+    /// Return the latest captured webcam frame from whichever session currently owns the camera.
+    pub fn latest_active_frame(&self) -> Option<Arc<WebcamFrame>> {
+        let guard = self.inner.lock().ok()?;
+        guard.as_ref().and_then(|a| a.reader.latest_frame())
+    }
 }
 
 #[cfg(test)]

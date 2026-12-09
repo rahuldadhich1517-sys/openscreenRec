@@ -76,6 +76,7 @@ export type WebcamShape = 'circle' | 'rounded-rect';
 
 export interface WebcamConfig {
   enabled: boolean;
+  show_overlay?: boolean;
   device_id?: string | null;
   position: WebcamPosition;
   size: WebcamSize;
