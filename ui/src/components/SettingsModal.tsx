@@ -49,6 +49,8 @@ const DEFAULT_WEBCAM: WebcamConfig = {
   mirror: true,
 };
 
+declare const __APP_VERSION__: string | undefined;
+
 interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -59,6 +61,7 @@ interface SettingsModalProps {
   initialTab?: SettingsTab;
   externalCameraStatus?: CameraCoordinatorStatus | null;
   recordingState?: RecordingState;
+  appVersion?: string;
 }
 
 const DEFAULT_MICS: AudioDeviceInfo[] = [
@@ -93,7 +96,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   initialTab = 'video',
   externalCameraStatus = null,
   recordingState: propRecordingState = 'Idle',
+  appVersion,
 }) => {
+  const resolvedAppVersion =
+    appVersion ??
+    (typeof window !== 'undefined' ? (window as any).__INITIAL_DATA__?.app_version : undefined) ??
+    (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'unknown');
   const [config, setConfig] = useState<AppConfig>({
     ...initialConfig,
     webcam: initialConfig.webcam ?? DEFAULT_WEBCAM,
@@ -349,26 +357,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   }, [config.hotkeys]);
 
-  // Simulated live activity levels for the audio VU meters
-  const [micActivity, setMicActivity] = useState<number>(0.2);
-  const [sysActivity, setSysActivity] = useState<number>(0.35);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const interval = setInterval(() => {
-      if (config.audio.record_microphone && !config.audio.microphone_muted) {
-        setMicActivity(0.1 + Math.random() * 0.5 * config.audio.microphone_gain);
-      } else {
-        setMicActivity(0);
-      }
-      if (config.audio.record_system_audio && !config.audio.system_audio_muted) {
-        setSysActivity(0.15 + Math.random() * 0.55 * config.audio.system_audio_gain);
-      } else {
-        setSysActivity(0);
-      }
-    }, 120);
-    return () => clearInterval(interval);
-  }, [isOpen, config.audio]);
+  // Live WASAPI peak-level metering is not streamed to Settings yet; keep meters honest & inactive.
+  const micMeterLabel = config.audio.microphone_muted
+    ? 'MUTED'
+    : config.audio.record_microphone
+      ? 'Live metering unavailable'
+      : 'INACTIVE';
+  const sysMeterLabel = config.audio.system_audio_muted
+    ? 'MUTED'
+    : config.audio.record_system_audio
+      ? 'Live metering unavailable'
+      : 'INACTIVE';
 
   if (!isOpen) return null;
 
@@ -1224,15 +1223,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div>
                       <div className="flex justify-between text-[11px] text-zinc-500 mb-1">
                         <span>Signal Activity Meter</span>
-                        <span className="font-mono">
-                          {config.audio.microphone_muted ? 'MUTED' : `${Math.round(micActivity * 100)}%`}
-                        </span>
+                        <span className="font-mono">{micMeterLabel}</span>
                       </div>
                       <div className="h-1.5 bg-zinc-950 rounded-full overflow-hidden border border-zinc-800">
-                        <div
-                          className="h-full bg-emerald-500 transition-all duration-100"
-                          style={{ width: `${Math.min(100, micActivity * 100)}%` }}
-                        />
+                        <div className="h-full bg-emerald-500/40" style={{ width: '0%' }} />
                       </div>
                     </div>
                   </div>
@@ -1344,15 +1338,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div>
                       <div className="flex justify-between text-[11px] text-zinc-500 mb-1">
                         <span>Signal Activity Meter</span>
-                        <span className="font-mono">
-                          {config.audio.system_audio_muted ? 'MUTED' : `${Math.round(sysActivity * 100)}%`}
-                        </span>
+                        <span className="font-mono">{sysMeterLabel}</span>
                       </div>
                       <div className="h-1.5 bg-zinc-950 rounded-full overflow-hidden border border-zinc-800">
-                        <div
-                          className="h-full bg-blue-500 transition-all duration-100"
-                          style={{ width: `${Math.min(100, sysActivity * 100)}%` }}
-                        />
+                        <div className="h-full bg-blue-500/40" style={{ width: '0%' }} />
                       </div>
                     </div>
                   </div>
@@ -1709,7 +1698,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="p-4 rounded-xl bg-zinc-950/60 border border-zinc-800/80 space-y-3">
                 <span className="font-semibold text-white block text-sm">About OpenScreenRec</span>
                 <div className="space-y-1 text-xs text-zinc-400">
-                  <p><span className="text-zinc-200 font-medium">Version:</span> 0.1.0 (Phase 5 - Quality Profiles & Settings)</p>
+                  <p><span className="text-zinc-200 font-medium">Version:</span> {resolvedAppVersion}</p>
                   <p><span className="text-zinc-200 font-medium">Capture Engine:</span> Windows Graphics Capture (WGC) + Direct3D 11</p>
                   <p><span className="text-zinc-200 font-medium">Media Pipeline:</span> Media Foundation H.264 Video + AAC-LC Audio</p>
                   <p><span className="text-zinc-200 font-medium">Audio Architecture:</span> WASAPI Event-Driven Low-Latency Capture</p>

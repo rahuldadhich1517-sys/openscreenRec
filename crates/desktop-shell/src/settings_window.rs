@@ -20,8 +20,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
+fn default_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsPayload {
+    #[serde(default = "default_app_version")]
+    pub app_version: String,
     pub is_settings_window: bool,
     pub open_settings: bool,
     pub config: AppConfig,
@@ -40,6 +46,7 @@ pub struct SettingsPayload {
 impl Default for SettingsPayload {
     fn default() -> Self {
         Self {
+            app_version: default_app_version(),
             is_settings_window: true,
             open_settings: true,
             config: AppConfig::default(),

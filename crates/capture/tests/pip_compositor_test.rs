@@ -494,9 +494,40 @@ fn test_pip_compositor_gpu_performance_benchmarks() {
     println!("  GPU PiP Overlay Pass (Circle 1080p): Avg GPU Query: {:.3} ms", overlay_gpu_sum / iters as f64);
     println!("  Total End-to-End (1080p / Scaled):   {:.3} ms / {:.3} ms", avg_comp_wall_ms, avg_scale_wall_ms);
     println!("  Compositor GPU VRAM Footprint:       {:.2} MB", vram_mb);
-    println!("  Output Pool Available Count:         {}/4", compositor.output_pool.available_count());
+    println!("  Output Pool Available Count:         {}/{}", compositor.output_pool.available_count(), screenrec_capture::pip_compositor::DEFAULT_OUTPUT_POOL_SIZE);
     println!("  Composition Failures:                {}", compositor.stats().composition_failures);
 
     assert_eq!(compositor.stats().composition_failures, 0);
-    assert_eq!(compositor.output_pool.available_count(), 4);
+    assert_eq!(compositor.output_pool.available_count(), screenrec_capture::pip_compositor::DEFAULT_OUTPUT_POOL_SIZE);
+}
+
+#[test]
+fn test_output_texture_pool_slow_consumer_recovery_and_bounded_drops() {
+    let d3d11 = Arc::new(D3D11Context::new().unwrap());
+    let pool_cap = screenrec_capture::pip_compositor::DEFAULT_OUTPUT_POOL_SIZE;
+    let mut pool = OutputTexturePool::new(&d3d11.device, 640, 360, pool_cap).unwrap();
+    assert_eq!(pool.available_count(), pool_cap);
+
+    // Fill all slots to simulate a slow async encoder consumer
+    let mut held = Vec::with_capacity(pool_cap);
+    for _ in 0..pool_cap {
+        let (lease, _, _) = pool.acquire(&d3d11.context, Duration::from_millis(5)).unwrap();
+        held.push(lease);
+    }
+    assert_eq!(pool.available_count(), 0);
+
+    // Next acquire must fail cleanly (controlled drop) without allocating unbounded memory
+    let err = pool.acquire(&d3d11.context, Duration::from_millis(2));
+    assert!(err.is_err());
+
+    // Releasing one slot allows immediate recovery without stalling the remaining slots
+    let released = held.remove(0);
+    drop(released);
+    assert_eq!(pool.available_count(), 1);
+    let (reacquired, _, _) = pool.acquire(&d3d11.context, Duration::from_millis(5)).unwrap();
+    held.push(reacquired);
+    assert_eq!(pool.available_count(), 0);
+
+    drop(held);
+    assert_eq!(pool.available_count(), pool_cap);
 }

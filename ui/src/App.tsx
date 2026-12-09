@@ -72,6 +72,9 @@ export const App: React.FC = () => {
   const [playbacks, setPlaybacks] = useState<AudioDeviceInfo[]>([]);
   const [webcams, setWebcams] = useState<WebcamDeviceInfo[]>([]);
   const [cameraStatus, setCameraStatus] = useState<CameraCoordinatorStatus | null>(null);
+  const [appVersion, setAppVersion] = useState<string | undefined>(() =>
+    (window as any).__INITIAL_DATA__?.app_version
+  );
   const isDeviceFault = false;
 
   const isDedicatedAppWindow = Boolean(
@@ -92,6 +95,7 @@ export const App: React.FC = () => {
       if (initial.playbacks) setPlaybacks(initial.playbacks);
       if (initial.camera_status) setCameraStatus(initial.camera_status);
       if (initial.recording_state) setState(initial.recording_state as RecordingState);
+      if (initial.app_version) setAppVersion(initial.app_version);
       if (initial.settings_tab === 'webcam') setSettingsSubTab('webcam');
       if (initial.openSettings || initial.open_settings || isDedicatedAppWindow) {
         setIsModalOpen(true);
@@ -106,6 +110,7 @@ export const App: React.FC = () => {
           if (data?.playbacks) setPlaybacks(data.playbacks);
           if (data?.camera_status) setCameraStatus(data.camera_status);
           if (data?.recording_state) setState(data.recording_state as RecordingState);
+          if (data?.app_version) setAppVersion(data.app_version);
         })
         .catch(() => {});
     }
@@ -300,6 +305,7 @@ export const App: React.FC = () => {
                 initialTab={settingsSubTab}
                 externalCameraStatus={cameraStatus}
                 recordingState={state}
+                appVersion={appVersion}
               />
             </div>
           )}
@@ -424,6 +430,7 @@ export const App: React.FC = () => {
                     initialTab={settingsSubTab}
                     externalCameraStatus={cameraStatus}
                     recordingState={state}
+                    appVersion={appVersion}
                   />
                 </div>
               )}

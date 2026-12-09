@@ -38,13 +38,27 @@ extern "system" {
     fn MessageBeep(utype: u32) -> i32;
 }
 
-fn generate_output_filename(dir: &PathBuf, prefix: &str) -> PathBuf {
-    let now = SystemTime::now()
+fn generate_output_filename_with_stamp(dir: &Path, prefix: &str, timestamp_ms: u128) -> PathBuf {
+    let primary = dir.join(format!("{}_{}.mp4", prefix, timestamp_ms));
+    if !primary.exists() {
+        return primary;
+    }
+    let mut suffix = 1u64;
+    loop {
+        let candidate = dir.join(format!("{}_{}_{}.mp4", prefix, timestamp_ms, suffix));
+        if !candidate.exists() {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn generate_output_filename(dir: &Path, prefix: &str) -> PathBuf {
+    let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let file_name = format!("{}_{}.mp4", prefix, now);
-    dir.join(file_name)
+        .as_millis();
+    generate_output_filename_with_stamp(dir, prefix, now_ms)
 }
 
 fn generate_screenshot_filename(dir: &Path) -> PathBuf {
@@ -1054,6 +1068,12 @@ fn run_app(args: &[String], _cli_mode: bool) -> Result<(), Box<dyn std::error::E
     settings_window.set_on_config_changed(move |new_cfg| {
         let _ = config_tx.send(new_cfg);
     });
+    desktop_shell.update_status(
+        false,
+        config.audio.microphone_muted,
+        config.audio.system_audio_muted,
+        false,
+    );
     sync_shell_webcam_status(&desktop_shell, &config, &camera_coordinator, false);
     println!("[Shell] Desktop Shell and Floating Toolbar initialized");
     println!("[Ready] Press Alt+S to trigger capture, or click the floating edge pill!");
@@ -1073,6 +1093,18 @@ fn run_app(args: &[String], _cli_mode: bool) -> Result<(), Box<dyn std::error::E
                     println!("[Main] Applied live configuration update: {} FPS, {:?}, Webcam={}", cfg.video.framerate, cfg.video.quality_preset, cfg.webcam.enabled);
                     config = cfg;
                     let is_rec = matches!(state_machine.state(), RecordingState::Recording | RecordingState::Paused);
+                    if let Some(ref rec) = active_recording {
+                        rec.set_mic_muted(config.audio.microphone_muted);
+                        rec.set_sys_muted(config.audio.system_audio_muted);
+                        rec.set_mic_volume(config.audio.microphone_gain);
+                        rec.set_sys_volume(config.audio.system_audio_gain);
+                    }
+                    desktop_shell.update_status(
+                        is_rec,
+                        config.audio.microphone_muted,
+                        config.audio.system_audio_muted,
+                        false,
+                    );
                     sync_shell_webcam_status(&desktop_shell, &config, &camera_coordinator, is_rec);
                 }
             }
@@ -1089,7 +1121,7 @@ fn run_app(args: &[String], _cli_mode: bool) -> Result<(), Box<dyn std::error::E
                             handle_capture_request(&mut state_machine, &mut active_recording, &mut active_recording_guard, &config, &settings_window, &desktop_shell, &camera_coordinator);
                         }
                         ShellAction::PauseResume => {
-                            handle_pause_resume_request(&mut state_machine, &mut active_recording, &settings_window);
+                            handle_pause_resume_request(&mut state_machine, &mut active_recording, &settings_window, &desktop_shell);
                         }
                         ShellAction::Screenshot => {
                             println!("[ShellAction] Screenshot requested from UI");
@@ -1126,16 +1158,30 @@ fn run_app(args: &[String], _cli_mode: bool) -> Result<(), Box<dyn std::error::E
                             }
                         }
                         ShellAction::ToggleMicMute => {
-                            println!("[ShellAction] Toggle Microphone Mute requested from Toolbar");
-                            if let Some(ref rec) = active_recording {
-                                rec.set_mic_muted(true);
-                            }
+                            let is_rec = matches!(state_machine.state(), RecordingState::Recording | RecordingState::Paused);
+                            let muted = toggle_mic_mute_state(&mut config, active_recording.as_ref());
+                            let _ = config.save();
+                            settings_window.update_config_snapshot(&config);
+                            desktop_shell.update_status(
+                                is_rec,
+                                config.audio.microphone_muted,
+                                config.audio.system_audio_muted,
+                                false,
+                            );
+                            println!("[ShellAction] Microphone mute toggled -> muted={}", muted);
                         }
                         ShellAction::ToggleSysMute => {
-                            println!("[ShellAction] Toggle System Audio Mute requested from Toolbar");
-                            if let Some(ref rec) = active_recording {
-                                rec.set_sys_muted(true);
-                            }
+                            let is_rec = matches!(state_machine.state(), RecordingState::Recording | RecordingState::Paused);
+                            let muted = toggle_sys_mute_state(&mut config, active_recording.as_ref());
+                            let _ = config.save();
+                            settings_window.update_config_snapshot(&config);
+                            desktop_shell.update_status(
+                                is_rec,
+                                config.audio.microphone_muted,
+                                config.audio.system_audio_muted,
+                                false,
+                            );
+                            println!("[ShellAction] System audio mute toggled -> muted={}", muted);
                         }
                         ShellAction::Exit => {
                             screenrec_core::log_info("Shutdown", "Clean exit requested from Shell");
@@ -1375,7 +1421,7 @@ fn handle_hotkey_event(
         }
         HotkeyEvent::PauseResume => {
             println!("[Hotkey] Alt+Q pressed (Pause/Resume Toggle)");
-            handle_pause_resume_request(state_machine, active_recording, settings_window);
+            handle_pause_resume_request(state_machine, active_recording, settings_window, desktop_shell);
         }
         HotkeyEvent::ActionTrigger => {
             println!("[Hotkey] Screenshot hotkey triggered (ActionTrigger)");
@@ -1501,7 +1547,9 @@ fn handle_capture_request(
                             println!("[Pipeline] Live recording active. Press Alt+S or click Stop to finish.");
                         }
                         Err(e) => {
-                            eprintln!("[Pipeline] Failed to start recording session: {:?}", e);
+                            let err_msg = format!("Failed to start recording session: {:?}", e);
+                            eprintln!("[Pipeline] {}", err_msg);
+                            screenrec_core::log_error("Recording", &err_msg);
                             let _ = state_machine.transition(RecordingAction::Stop);
                             let _ = state_machine.transition(RecordingAction::FinishedFinalizing);
                             desktop_shell.update_status(false, config.audio.microphone_muted, config.audio.system_audio_muted, false);
@@ -1527,6 +1575,8 @@ fn handle_capture_request(
         }
         RecordingState::Recording | RecordingState::Paused => {
             let _ = state_machine.transition(RecordingAction::Stop);
+            desktop_shell.update_recording_state(state_machine.state());
+            settings_window.set_recording_state("Finalizing");
             println!("[Capture] Stop requested. Finalizing MP4 container...");
 
             if let Some(session) = active_recording.take() {
@@ -1568,25 +1618,56 @@ fn handle_capture_request(
     }
 }
 
+fn toggle_mic_mute_state(config: &mut AppConfig, active_recording: Option<&ActiveRecording>) -> bool {
+    let next = !config.audio.microphone_muted;
+    config.audio.microphone_muted = next;
+    if let Some(rec) = active_recording {
+        rec.set_mic_muted(next);
+    }
+    next
+}
+
+fn toggle_sys_mute_state(config: &mut AppConfig, active_recording: Option<&ActiveRecording>) -> bool {
+    let next = !config.audio.system_audio_muted;
+    config.audio.system_audio_muted = next;
+    if let Some(rec) = active_recording {
+        rec.set_sys_muted(next);
+    }
+    next
+}
+
 fn handle_pause_resume_request(
     state_machine: &mut StateMachine,
     active_recording: &mut Option<ActiveRecording>,
     settings_window: &SettingsWindow,
+    desktop_shell: &DesktopShell,
 ) {
     match state_machine.state() {
         RecordingState::Recording => {
-            if let Some(session) = active_recording.as_ref() {
-                session.pause();
+            let Some(session) = active_recording.as_ref() else {
+                eprintln!("[Capture] Pause failed: no active recording session");
+                return;
+            };
+            if let Err(e) = state_machine.transition(RecordingAction::Pause) {
+                eprintln!("[Capture] Pause transition failed: {:?}", e);
+                return;
             }
-            let _ = state_machine.transition(RecordingAction::Pause);
+            session.pause();
+            desktop_shell.update_recording_state(state_machine.state());
             settings_window.set_recording_state("Paused");
             println!("[Capture] State -> Paused");
         }
         RecordingState::Paused => {
-            if let Some(session) = active_recording.as_ref() {
-                session.resume();
+            let Some(session) = active_recording.as_ref() else {
+                eprintln!("[Capture] Resume failed: no active recording session");
+                return;
+            };
+            if let Err(e) = state_machine.transition(RecordingAction::Resume) {
+                eprintln!("[Capture] Resume transition failed: {:?}", e);
+                return;
             }
-            let _ = state_machine.transition(RecordingAction::Resume);
+            session.resume();
+            desktop_shell.update_recording_state(state_machine.state());
             settings_window.set_recording_state("Recording");
             println!("[Capture] State -> Recording (Resumed)");
         }
@@ -4768,4 +4849,114 @@ fn run_webcam_step6_matrix_suite(config: &AppConfig) -> Result<(), Box<dyn std::
     println!(" PHASE 7 STEP 6 MATRIX & PREVIEW PERF SUITE PASSED                       ");
     println!("=========================================================================");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mute_toggle_unmuted_to_muted_and_back_with_independent_channels() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.audio.microphone_muted);
+        assert!(!cfg.audio.system_audio_muted);
+
+        // Unmuted -> Muted (mic)
+        assert!(toggle_mic_mute_state(&mut cfg, None));
+        assert!(cfg.audio.microphone_muted);
+        assert!(!cfg.audio.system_audio_muted);
+
+        // Muted -> Unmuted (mic)
+        assert!(!toggle_mic_mute_state(&mut cfg, None));
+        assert!(!cfg.audio.microphone_muted);
+        assert!(!cfg.audio.system_audio_muted);
+
+        // Repeated toggles on system audio without affecting mic
+        assert!(toggle_sys_mute_state(&mut cfg, None));
+        assert!(cfg.audio.system_audio_muted);
+        assert!(!cfg.audio.microphone_muted);
+
+        assert!(!toggle_sys_mute_state(&mut cfg, None));
+        assert!(!cfg.audio.system_audio_muted);
+
+        assert!(toggle_mic_mute_state(&mut cfg, None));
+        assert!(toggle_sys_mute_state(&mut cfg, None));
+        assert!(cfg.audio.microphone_muted);
+        assert!(cfg.audio.system_audio_muted);
+    }
+
+    #[test]
+    fn test_desktop_shell_state_sync_for_recording_pause_resume_and_mute() {
+        let shell = DesktopShell::new().expect("DesktopShell::new should succeed");
+        let mut cfg = AppConfig::default();
+        let mut sm = StateMachine::new();
+
+        // Initial Idle state
+        assert_eq!(shell.status_snapshot(), (RecordingState::Idle, false, false));
+
+        // Mute while idle
+        let mic_muted = toggle_mic_mute_state(&mut cfg, None);
+        shell.update_status(false, mic_muted, cfg.audio.system_audio_muted, false);
+        assert_eq!(shell.status_snapshot(), (RecordingState::Idle, true, false));
+
+        // Transition Idle -> SelectingRegion -> Recording -> Paused -> Recording -> Finalizing -> Idle
+        sm.transition(RecordingAction::TriggerCapture).unwrap();
+        sm.transition(RecordingAction::RegionSelected(screenrec_core::geometry::Rect::new(0, 0, 640, 480))).unwrap();
+        shell.update_status(true, cfg.audio.microphone_muted, cfg.audio.system_audio_muted, false);
+        assert_eq!(shell.status_snapshot(), (RecordingState::Recording, true, false));
+
+        sm.transition(RecordingAction::Pause).unwrap();
+        shell.update_recording_state(sm.state());
+        assert_eq!(shell.status_snapshot(), (RecordingState::Paused, true, false));
+
+        // Unmute while paused
+        let mic_muted = toggle_mic_mute_state(&mut cfg, None);
+        shell.update_status(true, mic_muted, cfg.audio.system_audio_muted, false);
+        assert_eq!(shell.status_snapshot(), (RecordingState::Paused, false, false));
+
+        sm.transition(RecordingAction::Resume).unwrap();
+        shell.update_recording_state(sm.state());
+        assert_eq!(shell.status_snapshot(), (RecordingState::Recording, false, false));
+
+        sm.transition(RecordingAction::Stop).unwrap();
+        shell.update_recording_state(sm.state());
+        assert_eq!(shell.status_snapshot(), (RecordingState::Finalizing, false, false));
+
+        sm.transition(RecordingAction::FinishedFinalizing).unwrap();
+        shell.update_recording_state(sm.state());
+        assert_eq!(shell.status_snapshot(), (RecordingState::Idle, false, false));
+
+        shell.stop();
+    }
+
+    #[test]
+    fn test_generate_output_filename_collision_safe_within_same_timestamp() {
+        let tmp = std::env::temp_dir().join(format!(
+            "osr_filename_collision_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let stamp = 1_796_792_000_123u128;
+        let first = generate_output_filename_with_stamp(&tmp, "recording", stamp);
+        assert_eq!(first.file_name().unwrap().to_str().unwrap(), "recording_1796792000123.mp4");
+        std::fs::write(&first, b"stub1").unwrap();
+
+        let second = generate_output_filename_with_stamp(&tmp, "recording", stamp);
+        assert_eq!(second.file_name().unwrap().to_str().unwrap(), "recording_1796792000123_1.mp4");
+        std::fs::write(&second, b"stub2").unwrap();
+
+        let third = generate_output_filename_with_stamp(&tmp, "recording", stamp);
+        assert_eq!(third.file_name().unwrap().to_str().unwrap(), "recording_1796792000123_2.mp4");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_settings_payload_carries_package_version() {
+        let payload = SettingsPayload::default();
+        assert_eq!(payload.app_version, env!("CARGO_PKG_VERSION"));
+        assert_ne!(payload.app_version, "0.1.0");
+    }
 }

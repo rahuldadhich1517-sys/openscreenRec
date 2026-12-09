@@ -1,0 +1,20 @@
+﻿[05:41:37.767] [+0.001s] [INFO] [ThreadId(1):main] Startup (OpenScreenRec v0.2.0 starting (cli_mode=true))
+===========================================================
+ OpenScreenRec - Phase 3 Audio Device Enumeration         
+===========================================================
+
+[1] Microphones & Capture Endpoints:
+    [1] [DEFAULT] "Microphone (High Definition Audio Device)" (Microphone (Capture)) - Active | Format: 44100 Hz, 2-ch, 32-bit IEEE_FLOAT (352800 B/s) | ID: {0.0.1.00000000}.{25e435c8-06f2-4ee5-a94f-2b7883352a1e}
+        Format: 44100 Hz, 2-ch, 32-bit IEEE_FLOAT (352800 B/s)
+
+    * Default Microphone: "Microphone (High Definition Audio Device)" [{0.0.1.00000000}.{25e435c8-06f2-4ee5-a94f-2b7883352a1e}]
+
+[2] Playback & System Audio Loopback Endpoints:
+    [1] [DEFAULT] "Speakers (High Definition Audio Device)" (System Audio (Loopback)) - Active | Format: 48000 Hz, 2-ch, 32-bit IEEE_FLOAT (384000 B/s) | ID: {0.0.0.00000000}.{f50bb549-6546-4c4c-aeda-44b664e1db7e}
+        Format: 48000 Hz, 2-ch, 32-bit IEEE_FLOAT (384000 B/s)
+
+    * Default Playback: "Speakers (High Definition Audio Device)" [{0.0.0.00000000}.{f50bb549-6546-4c4c-aeda-44b664e1db7e}]
+
+===========================================================
+ AUDIO DEVICE ENUMERATION COMPLETED                       
+===========================================================

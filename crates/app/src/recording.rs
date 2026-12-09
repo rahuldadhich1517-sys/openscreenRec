@@ -144,6 +144,61 @@ pub struct WebcamCaptureOptions {
     pub preferred_fps: Option<f32>,
 }
 
+pub(crate) fn make_recording_staging_path(final_path: &Path) -> PathBuf {
+    let stem = final_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("recording");
+    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!("{}.partial.mp4", stem))
+}
+
+pub(crate) fn validate_recording_destination(final_path: &Path) -> AppResult<()> {
+    if let Some(parent) = final_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Output directory does not exist: {:?}", parent),
+            )));
+        }
+    }
+    if final_path.exists() {
+        return Err(AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("Refusing to overwrite existing recording: {:?}", final_path),
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn commit_staged_recording(staging_path: &Path, final_path: &Path) -> AppResult<u64> {
+    if final_path.exists() {
+        let _ = std::fs::remove_file(staging_path);
+        return Err(AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("Refusing to overwrite existing recording: {:?}", final_path),
+        )));
+    }
+    let meta = std::fs::metadata(staging_path).map_err(|e| {
+        let _ = std::fs::remove_file(staging_path);
+        AppError::Io(e)
+    })?;
+    let size = meta.len();
+    if size < 32 {
+        let _ = std::fs::remove_file(staging_path);
+        return Err(AppError::Encoder(format!(
+            "Staged MP4 is incomplete ({} bytes): {:?}",
+            size, staging_path
+        )));
+    }
+    if let Err(e) = std::fs::rename(staging_path, final_path) {
+        let _ = std::fs::remove_file(staging_path);
+        return Err(AppError::Io(e));
+    }
+    Ok(size)
+}
+
 #[derive(Debug, Clone)]
 pub struct PauseRecord {
     pub pause_start_qpc_100ns: i64,
@@ -560,6 +615,7 @@ pub struct ActiveRecording {
     master_start_qpc_100ns: i64,
     pause_records: Arc<std::sync::Mutex<Vec<PauseRecord>>>,
     output_path: PathBuf,
+    staging_path: PathBuf,
     audio_subsystem: Option<ActiveAudioSubsystem>,
     webcam_session: Option<WebcamCaptureSession>,
     webcam_coordinator: Option<Arc<CameraSessionCoordinator>>,
@@ -665,6 +721,8 @@ impl ActiveRecording {
         camera_coordinator: Option<Arc<CameraSessionCoordinator>>,
     ) -> AppResult<Self> {
         let output_path_buf = output_path.as_ref().to_path_buf();
+        validate_recording_destination(&output_path_buf)?;
+        let staging_path_buf = make_recording_staging_path(&output_path_buf);
         let d3d11 = Arc::new(D3D11Context::new()?);
 
         // Prevent display and system sleep during active screen recording
@@ -675,6 +733,7 @@ impl ActiveRecording {
         // Bounded frame channel: backpressure limit of 60 frames
         let (frame_tx, frame_rx) = bounded::<CaptureMessage>(60);
         let (completion_tx, completion_rx) = bounded::<AppResult<RecordingStats>>(1);
+        let (init_tx, init_rx) = bounded::<AppResult<()>>(1);
 
         // Unified Pause / Resume tracking
         let pause_flag = Arc::new(AtomicBool::new(false));
@@ -859,6 +918,7 @@ impl ActiveRecording {
         let active_stop_qpc_100ns = Arc::new(AtomicI64::new(0));
         let active_stop_clone = active_stop_qpc_100ns.clone();
         let out_path_clone = output_path_buf.clone();
+        let staging_path_clone = staging_path_buf.clone();
 
         let initial_ram_bytes = unsafe {
             let process = GetCurrentProcess();
@@ -1004,14 +1064,20 @@ impl ActiveRecording {
 
                 let init_start = Instant::now();
                 let mut encoder = match Mp4VideoEncoder::create_with_audio(
-                    &out_path_clone,
+                    &staging_path_clone,
                     video_config,
                     audio_encoder_config,
                     Some(&d3d11.device),
                 ) {
-                    Ok(enc) => enc,
+                    Ok(enc) => {
+                        let _ = init_tx.send(Ok(()));
+                        enc
+                    }
                     Err(e) => {
-                        let _ = completion_tx.send(Err(e));
+                        let _ = std::fs::remove_file(&staging_path_clone);
+                        let err_msg = format!("Encoder initialization failed: {}", e);
+                        let _ = init_tx.send(Err(AppError::Encoder(err_msg.clone())));
+                        let _ = completion_tx.send(Err(AppError::Encoder(err_msg)));
                         return;
                     }
                 };
@@ -1190,12 +1256,16 @@ impl ActiveRecording {
 
                 if is_cancelled {
                     drop(encoder);
-                    let _ = std::fs::remove_file(&out_path_clone);
+                    let _ = std::fs::remove_file(&staging_path_clone);
                     let _ = completion_tx.send(Err(AppError::Encoder("Recording cancelled".to_string())));
                     return;
                 }
 
                 let finalize_start = Instant::now();
+                let frame_duration_100ns = encoder.frame_duration_100ns;
+                let audio_sample_count = encoder.audio_sample_count();
+                let audio_valid_pcm_frames = encoder.audio_valid_pcm_frames();
+                let audio_aac_padded_frames = encoder.audio_padded_frames();
                 let finalize_result = encoder.finalize();
                 let encoder_finalize_ms = finalize_start.elapsed().as_secs_f64() * 1000.0;
                 let wall_clock_secs = session_start.elapsed().as_secs_f64();
@@ -1204,10 +1274,16 @@ impl ActiveRecording {
                 let producer_accepted_frames = capture_metrics.producer_accepted_frames.load(Ordering::Relaxed);
                 let queue_rejected_frames = capture_metrics.queue_rejected_frames.load(Ordering::Relaxed);
 
-                let stats_result = finalize_result.and_then(|total_frames| {
-                    let file_size_bytes = std::fs::metadata(&out_path_clone)
-                        .map(|m| m.len())
-                        .unwrap_or(0);
+                let stats_result = finalize_result
+                    .and_then(|total_frames| {
+                        let file_size_bytes = commit_staged_recording(&staging_path_clone, &out_path_clone)?;
+                        Ok((total_frames, file_size_bytes))
+                    })
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&staging_path_clone);
+                        e
+                    })
+                    .and_then(|(total_frames, file_size_bytes)| {
 
                     let duration_secs = if fps > 0 {
                         total_frames as f64 / fps as f64
@@ -1217,7 +1293,7 @@ impl ActiveRecording {
 
                     let last_pts = last_written_pts.unwrap_or(0);
                     let timeline_duration_secs = if total_frames > 0 {
-                        (last_pts + encoder.frame_duration_100ns) as f64 / 10_000_000.0
+                        (last_pts + frame_duration_100ns) as f64 / 10_000_000.0
                     } else {
                         0.0
                     };
@@ -1295,17 +1371,15 @@ impl ActiveRecording {
                     let stop_qpc_100ns = master_start_qpc_100ns + active_stop_100ns + cum_paused;
                     let pause_records_list = pause_records_clone.lock().map(|r| r.clone()).unwrap_or_default();
                     let video_final_presentation_100ns = if total_frames > 0 {
-                        last_pts + encoder.frame_duration_100ns
+                        last_pts + frame_duration_100ns
                     } else {
                         0
                     };
-                    let audio_valid_pcm_frames = encoder.audio_valid_pcm_frames();
                     let audio_valid_pcm_endpoint_100ns = if audio_valid_pcm_frames > 0 {
                         ((audio_valid_pcm_frames as u128 * 10_000_000) / screenrec_audio::TARGET_SAMPLE_RATE as u128) as i64
                     } else {
                         0
                     };
-                    let audio_aac_padded_frames = encoder.audio_padded_frames();
 
                     screenrec_core::log_diagnostic(
                         "Recording timeline endpoints reconciled.",
@@ -1403,7 +1477,7 @@ impl ActiveRecording {
                         cpu_user_ms,
                         cpu_kernel_ms,
                         output_path: out_path_clone,
-                        audio_sample_count: encoder.audio_sample_count(),
+                        audio_sample_count,
                         recording_start_qpc_100ns: master_start_qpc_100ns,
                         stop_qpc_100ns,
                         cumulative_paused_100ns: cum_paused,
@@ -1459,6 +1533,36 @@ impl ActiveRecording {
             })
             .map_err(|e| AppError::Encoder(format!("Failed to spawn encoder thread: {:?}", e)))?;
 
+        // Wait synchronously for encoder initialization so failures surface immediately at start()
+        let init_outcome = match init_rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(res) => res,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                Err(AppError::Encoder("Encoder initialization timed out after 15s".to_string()))
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                Err(AppError::Encoder("Encoder thread disconnected during initialization".to_string()))
+            }
+        };
+
+        if let Err(init_err) = init_outcome {
+            capture.stop();
+            if let Some(mut audio) = audio_subsystem {
+                let _ = audio.stop();
+            }
+            if let Some(mut cam) = webcam_session_opt {
+                let _ = cam.stop();
+            }
+            if let Some(coord) = camera_coordinator {
+                let _ = coord.release_recording();
+            }
+            let _ = encoder_handle.join();
+            let _ = std::fs::remove_file(&staging_path_buf);
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+            return Err(init_err);
+        }
+
         Ok(Self {
             capture,
             encoder_handle: Some(encoder_handle),
@@ -1472,6 +1576,7 @@ impl ActiveRecording {
             master_start_qpc_100ns,
             pause_records,
             output_path: output_path_buf,
+            staging_path: staging_path_buf,
             audio_subsystem,
             webcam_session: webcam_session_opt,
             webcam_coordinator: camera_coordinator,
@@ -1566,9 +1671,9 @@ impl ActiveRecording {
             let _ = handle.join();
         }
 
-        // 6. Clean up partial output file if it exists
-        if self.output_path.exists() {
-            let _ = std::fs::remove_file(&self.output_path);
+        // 6. Clean up partial staging file if it exists (never touch final output_path)
+        if self.staging_path.exists() {
+            let _ = std::fs::remove_file(&self.staging_path);
         }
 
         // Restore normal power management
@@ -1722,5 +1827,141 @@ impl Drop for ActiveRecording {
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_staging_path_and_destination_validation_preserves_existing() {
+        let tmp = std::env::temp_dir().join(format!("osr_rec_stage_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let existing = tmp.join("existing_recording.mp4");
+        std::fs::write(&existing, b"existing_valid_mp4_content_preserved").unwrap();
+
+        let staging = make_recording_staging_path(&existing);
+        assert_eq!(staging.file_name().unwrap().to_str().unwrap(), "existing_recording.partial.mp4");
+        assert!(screenrec_core::library::is_partial_staging_filename(
+            staging.file_name().unwrap().to_str().unwrap()
+        ));
+
+        // Destination validation must refuse to overwrite existing MP4
+        let dup_err = validate_recording_destination(&existing);
+        assert!(dup_err.is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing_valid_mp4_content_preserved");
+
+        // Missing parent directory must fail immediately
+        let missing_dir_out = tmp.join("does_not_exist").join("rec.mp4");
+        assert!(validate_recording_destination(&missing_dir_out).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_commit_staged_recording_cleanup_and_atomic_commit() {
+        let tmp = std::env::temp_dir().join(format!("osr_rec_commit_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Incomplete (<32 bytes) staging file must be cleaned up and never appear at final path
+        let final_bad = tmp.join("bad_rec.mp4");
+        let stage_bad = make_recording_staging_path(&final_bad);
+        std::fs::write(&stage_bad, b"tiny").unwrap();
+        assert!(commit_staged_recording(&stage_bad, &final_bad).is_err());
+        assert!(!stage_bad.exists(), "Incomplete staging file should be removed");
+        assert!(!final_bad.exists(), "Incomplete recording must not appear at final path");
+
+        // 2. Valid staging file commits cleanly and removes .partial.mp4
+        let final_ok = tmp.join("good_rec.mp4");
+        let stage_ok = make_recording_staging_path(&final_ok);
+        let payload = vec![0xABu8; 128];
+        std::fs::write(&stage_ok, &payload).unwrap();
+        let size = commit_staged_recording(&stage_ok, &final_ok).unwrap();
+        assert_eq!(size, 128);
+        assert!(!stage_ok.exists());
+        assert!(final_ok.exists());
+
+        // 3. Attempting to commit over an existing file fails safely and cleans staging
+        let stage_dup = tmp.join("dup.partial.mp4");
+        std::fs::write(&stage_dup, &payload).unwrap();
+        assert!(commit_staged_recording(&stage_dup, &final_ok).is_err());
+        assert!(!stage_dup.exists());
+        assert_eq!(std::fs::read(&final_ok).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_encoder_init_failure_surfaces_immediately_without_leaving_partial_mp4() {
+        let tmp = std::env::temp_dir().join(format!("osr_rec_init_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Missing directory fails immediately at start()
+        let missing_out = tmp.join("nonexistent_dir").join("fail.mp4");
+        let res_missing = ActiveRecording::start(&missing_out, CaptureTarget::PrimaryMonitor, None, 30);
+        assert!(res_missing.is_err());
+        assert!(!missing_out.exists());
+
+        // 2. Force Mp4VideoEncoder::create_with_audio to fail inside video-encoder-thread
+        //    by pre-creating a read-only file at the staging path (passes destination pre-check,
+        //    fails MFCreateSinkWriterFromURL with ACCESS_DENIED on background thread).
+        let invalid_out = tmp.join("encoder_init_fail.mp4");
+        let staging_ro = make_recording_staging_path(&invalid_out);
+        std::fs::write(&staging_ro, b"locked").unwrap();
+        let mut perms = std::fs::metadata(&staging_ro).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&staging_ro, perms).unwrap();
+
+        let vcfg = VideoConfig::default();
+        let res_bad_video = ActiveRecording::start_with_video_and_audio(
+            &invalid_out,
+            CaptureTarget::PrimaryMonitor,
+            None,
+            &vcfg,
+            None,
+        );
+        // Restore writable so cleanup succeeds
+        if staging_ro.exists() {
+            let mut p = std::fs::metadata(&staging_ro).unwrap().permissions();
+            p.set_readonly(false);
+            let _ = std::fs::set_permissions(&staging_ro, p);
+        }
+        assert!(res_bad_video.is_err(), "Encoder init failure must surface immediately at start()");
+        assert!(!invalid_out.exists(), "Failed start must not create final .mp4");
+
+        // 3. Same encoder init failure with audio enabled also fails immediately
+        let invalid_audio_out = tmp.join("encoder_init_fail_av.mp4");
+        let staging_av_ro = make_recording_staging_path(&invalid_audio_out);
+        std::fs::write(&staging_av_ro, b"locked").unwrap();
+        let mut perms_av = std::fs::metadata(&staging_av_ro).unwrap().permissions();
+        perms_av.set_readonly(true);
+        std::fs::set_permissions(&staging_av_ro, perms_av).unwrap();
+
+        let audio_cfg = AudioRecordingConfig {
+            record_microphone: false,
+            record_system_audio: true,
+            ..AudioRecordingConfig::default()
+        };
+        let res_bad_av = ActiveRecording::start_with_video_and_audio(
+            &invalid_audio_out,
+            CaptureTarget::PrimaryMonitor,
+            None,
+            &vcfg,
+            Some(audio_cfg),
+        );
+        if staging_av_ro.exists() {
+            let mut p = std::fs::metadata(&staging_av_ro).unwrap().permissions();
+            p.set_readonly(false);
+            let _ = std::fs::set_permissions(&staging_av_ro, p);
+        }
+        assert!(res_bad_av.is_err(), "Audio-enabled encoder init failure must surface immediately");
+        assert!(!invalid_audio_out.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

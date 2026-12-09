@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -166,5 +167,72 @@ describe('RecordingLibrary & VideoEditorModal component rendering', () => {
     assert.equal(lockedButtons.length, 2);
     assert.match(html, /title="Rename"/);
     assert.match(html, /title="Delete recording"/);
+  });
+
+  it('displays package version in Settings General tab without stale 0.1.0 and removes fake audio VU simulation', async () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(uiRoot, 'package.json'), 'utf8')
+    );
+    const settingsSrc = fs.readFileSync(
+      path.resolve(uiRoot, 'src/components/SettingsModal.tsx'),
+      'utf8'
+    );
+    assert.doesNotMatch(settingsSrc, /Version:.*0\.1\.0/);
+    assert.doesNotMatch(settingsSrc, /Math\.random\(\)/);
+
+    const SettingsModal = await loadTsxComponent(
+      'src/components/SettingsModal.tsx',
+      'SettingsModal'
+    );
+    const baseConfig = {
+      hotkeys: { record_toggle: 'Alt+S', pause_resume: 'Alt+Q', action_trigger: 'Alt+D' },
+      video: {
+        framerate: 30,
+        quality: 75,
+        quality_preset: 'balanced',
+        custom_bitrate_kbps: 6000,
+        resolution_preset: 'original',
+        encoder_mode: 'auto',
+        capture_cursor: true,
+        highlight_cursor: false,
+        hardware_accel: true,
+      },
+      audio: {
+        record_microphone: true,
+        record_system_audio: true,
+        noise_reduction: false,
+        microphone_gain: 1.0,
+        system_audio_gain: 1.0,
+        microphone_muted: false,
+        system_audio_muted: true,
+      },
+      output_directory: 'C:\\Users\\Dell\\Videos\\OpenScreenRec',
+    };
+
+    const generalHtml = renderToStaticMarkup(
+      React.createElement(SettingsModal, {
+        isOpen: true,
+        onClose: () => {},
+        config: baseConfig,
+        onSave: () => {},
+        initialTab: 'general',
+        appVersion: pkg.version,
+      })
+    );
+    assert.match(generalHtml, new RegExp(`Version:.*${pkg.version.replace(/\./g, '\\.')}`));
+    assert.doesNotMatch(generalHtml, /0\.1\.0/);
+
+    const audioHtml = renderToStaticMarkup(
+      React.createElement(SettingsModal, {
+        isOpen: true,
+        onClose: () => {},
+        config: baseConfig,
+        onSave: () => {},
+        initialTab: 'audio',
+        appVersion: pkg.version,
+      })
+    );
+    assert.match(audioHtml, /Live metering unavailable/);
+    assert.match(audioHtml, /MUTED/);
   });
 });

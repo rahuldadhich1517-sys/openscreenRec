@@ -19,6 +19,8 @@ use crate::webcam::WebcamFrame;
 pub const DEFAULT_FRESHNESS_WINDOW_MS: f64 = 150.0;
 /// Stall / disconnection timeout (500 ms): frames older than this hide the overlay cleanly.
 pub const DEFAULT_STALL_TIMEOUT_MS: f64 = 500.0;
+/// Bounded output texture pool size tuned for 60 FPS async Hardware MFT surface retention.
+pub const DEFAULT_OUTPUT_POOL_SIZE: usize = 8;
 
 /// HLSL source for both full-screen aspect-preserving scaling blit and PiP overlay composition
 const COMPOSITOR_HLSL: &str = r#"
@@ -514,11 +516,17 @@ impl OutputTexturePool {
             }
             contended = true;
             self.total_retries += 1;
-            let sleep_t0 = Instant::now();
-            std::thread::sleep(Duration::from_millis(1));
-            let sleep_us = sleep_t0.elapsed().as_micros() as u64;
-            if sleep_us > self.max_single_sleep_us {
-                self.max_single_sleep_us = sleep_us;
+            if attempts <= 3 {
+                // Yield briefly before sleeping so sub-millisecond MFT releases don't hit
+                // Windows' ~15.6ms default sleep granularity and overshoot max_wait.
+                std::thread::yield_now();
+            } else {
+                let sleep_t0 = Instant::now();
+                std::thread::sleep(Duration::from_millis(1));
+                let sleep_us = sleep_t0.elapsed().as_micros() as u64;
+                if sleep_us > self.max_single_sleep_us {
+                    self.max_single_sleep_us = sleep_us;
+                }
             }
         }
 
@@ -610,8 +618,8 @@ pub struct PipCompositor {
 impl PipCompositor {
     pub fn new(d3d11: Arc<D3D11Context>, output_width: u32, output_height: u32) -> AppResult<Self> {
         let device = &d3d11.device;
-        let pool = OutputTexturePool::new(device, output_width, output_height, 4)?;
-        let pool_vram = (4u64) * (output_width as u64) * (output_height as u64) * 4;
+        let pool = OutputTexturePool::new(device, output_width, output_height, DEFAULT_OUTPUT_POOL_SIZE)?;
+        let pool_vram = (DEFAULT_OUTPUT_POOL_SIZE as u64) * (output_width as u64) * (output_height as u64) * 4;
 
         unsafe {
             // 1. Compile Shaders

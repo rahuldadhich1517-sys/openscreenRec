@@ -1,0 +1,219 @@
+name: Package Validation (Windows x64 MSVC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Expected package version (SemVer without v prefix, e.g. 0.2.0)'
+        required: true
+        default: '0.2.0'
+
+permissions:
+  contents: read
+
+jobs:
+  validate-packaging:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate version format
+        id: ver
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = $env:INPUT_VERSION
+          if ([string]::IsNullOrWhiteSpace($v) -or $v -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version '$v'. Expected strict numeric MAJOR.MINOR.PATCH."
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Install Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Verify MSVC build environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustc --version
+          cargo --version
+          $targets = rustup target list --installed
+          if (-not ($targets | Select-String -SimpleMatch "x86_64-pc-windows-msvc" -Quiet)) {
+            throw "Missing x86_64-pc-windows-msvc target."
+          }
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies, build, and test
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Run Rust workspace tests (MSVC)
+        run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
+
+      - name: Install pinned Inno Setup 7.1.1 x64 (official portable compiler)
+        id: inno
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
+          $installerPath = Join-Path $env:RUNNER_TEMP "innosetup-7.1.1-x64.exe"
+          $portableDir = Join-Path $env:RUNNER_TEMP "InnoSetup-7.1.1-x64"
+
+          Invoke-WebRequest -Uri $url -OutFile $installerPath -UseBasicParsing
+          $expectedSha256 = "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $installerPath).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "Inno Setup installer SHA-256 mismatch. Expected $expectedSha256, got $actualSha256."
+          }
+
+          $sig = Get-AuthenticodeSignature -FilePath $installerPath
+          if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch 'Pyrsys B\.V\.') {
+            throw "Authenticode signature verification failed for innosetup-7.1.1-x64.exe (Status=$($sig.Status))."
+          }
+
+          if (Test-Path $portableDir) { Remove-Item $portableDir -Recurse -Force }
+          $proc = Start-Process -FilePath $installerPath -ArgumentList @(
+            "/SP-",
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/PORTABLE=1",
+            "/DIR=`"$portableDir`""
+          ) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Inno Setup portable installation failed with exit code $($proc.ExitCode)."
+          }
+
+          $iscc = Join-Path $portableDir "ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            throw "Inno Setup ISCC.exe not found at $iscc"
+          }
+          & $iscc --preprocess "$env:GITHUB_WORKSPACE\installer\openscreenrec.iss" | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compiler version preflight failed (expected 7.1.1.0)."
+          }
+          "iscc_path=$iscc" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build official MSVC static-CRT packages & SHA256SUMS.txt
+        id: pkg
+        shell: pwsh
+        env:
+          PKG_VERSION: ${{ steps.ver.outputs.version }}
+          ISCC_EXE: ${{ steps.inno.outputs.iscc_path }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distDir = Join-Path $env:RUNNER_TEMP "validation-dist-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          & .\scripts\package-windows.ps1 `
+            -Version $env:PKG_VERSION `
+            -OutputDir $distDir `
+            -IsccPath $env:ISCC_EXE
+          "dist_dir=$distDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Verify Portable ZIP, SHA256SUMS.txt, and clean-runner install/uninstall
+        shell: pwsh
+        env:
+          PKG_VERSION: ${{ steps.ver.outputs.version }}
+          DIST_DIR: ${{ steps.pkg.outputs.dist_dir }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = $env:PKG_VERSION
+          $distDir = $env:DIST_DIR
+          $zip = Join-Path $distDir "OpenScreenRec-$v-windows-x64-portable.zip"
+          $setup = Join-Path $distDir "OpenScreenRec-$v-windows-x64-setup.exe"
+          $sums = Join-Path $distDir "SHA256SUMS.txt"
+
+          # Verify SHA256SUMS.txt matches generated files
+          $sumText = Get-Content $sums -Raw
+          $hSetup = (Get-FileHash -Algorithm SHA256 -Path $setup).Hash.ToLowerInvariant()
+          $hZip = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($sumText -notmatch "$hSetup\s+OpenScreenRec-$v-windows-x64-setup\.exe") {
+            throw "SHA256SUMS.txt mismatch for setup.exe"
+          }
+          if ($sumText -notmatch "$hZip\s+OpenScreenRec-$v-windows-x64-portable\.zip") {
+            throw "SHA256SUMS.txt mismatch for portable.zip"
+          }
+
+          # Verify portable ZIP extraction in path with spaces
+          $extract = Join-Path $env:RUNNER_TEMP "zip verify space"
+          if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $zipExe = Join-Path $extract "OpenScreenRec\openscreenrec.exe"
+          $zipVerOut = (& $zipExe --version | Out-String).Trim()
+          if ($zipVerOut -notmatch "(?m)^OpenScreenRec $([regex]::Escape($v))$") {
+            throw "Unexpected --version output from ZIP exe: $zipVerOut"
+          }
+          Remove-Item $extract -Recurse -Force
+
+          # Verify silent per-user install, installed --version, sentinel preservation & uninstall
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\OpenScreenRec"
+          $installedExe = Join-Path $installDir "openscreenrec.exe"
+          $arpKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{9F2CA7D8-7A19-4964-9673-775455A9D847}_is1"
+          $startShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\OpenScreenRec\OpenScreenRec.lnk"
+
+          $installProc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/CURRENTUSER","/SUPPRESSMSGBOXES" -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            throw "Installer failed with exit code $($installProc.ExitCode)."
+          }
+          if (-not (Test-Path $installedExe)) { throw "Missing installed openscreenrec.exe" }
+          if (-not (Test-Path $arpKey)) { throw "Missing ARP uninstall registry entry" }
+
+          $installedVerOut = (& $installedExe --version | Out-String).Trim()
+          if ($installedVerOut -notmatch "(?m)^OpenScreenRec $([regex]::Escape($v))$") {
+            throw "Installed --version mismatch: expected 'OpenScreenRec $v', got '$installedVerOut'"
+          }
+
+          # Create temporary user-data sentinel files (do not overwrite existing user data)
+          $cfgDir = Join-Path $env:APPDATA "OpenScreenRec"
+          $recDir = Join-Path $env:USERPROFILE "Videos\OpenScreenRec"
+          New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $recDir -Force | Out-Null
+          $cfgSentinel = Join-Path $cfgDir "osr_validation_sentinel.json"
+          $recSentinel = Join-Path $recDir "osr_validation_keep.mp4"
+          $createdCfg = -not (Test-Path $cfgSentinel)
+          $createdRec = -not (Test-Path $recSentinel)
+          if ($createdCfg) { Set-Content -Path $cfgSentinel -Value '{"validation_sentinel":true}' -Encoding UTF8 }
+          if ($createdRec) { Set-Content -Path $recSentinel -Value 'VALIDATION_SENTINEL_MP4' -Encoding ASCII }
+
+          try {
+            $uninstaller = (Get-ItemProperty $arpKey).UninstallString.Trim('"')
+            $uninstProc = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait -PassThru
+            if ($uninstProc.ExitCode -ne 0) {
+              throw "Uninstaller failed with exit code $($uninstProc.ExitCode)."
+            }
+
+            if (Test-Path $installedExe) { throw "Uninstaller left openscreenrec.exe behind" }
+            if (Test-Path $startShortcut) { throw "Uninstaller left Start Menu shortcut behind" }
+            if (Test-Path $arpKey) { throw "Uninstaller left ARP registry entry behind" }
+            if (-not (Test-Path $cfgSentinel)) { throw "Silent uninstall deleted config sentinel!" }
+            if (-not (Test-Path $recSentinel)) { throw "Silent uninstall deleted recording sentinel!" }
+          } finally {
+            if ($createdCfg -and (Test-Path $cfgSentinel)) { Remove-Item $cfgSentinel -Force -ErrorAction SilentlyContinue }
+            if ($createdRec -and (Test-Path $recSentinel)) { Remove-Item $recSentinel -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Upload temporary validation artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openscreenrec-validation-x64-${{ steps.ver.outputs.version }}
+          retention-days: 7
+          path: |
+            ${{ steps.pkg.outputs.dist_dir }}\OpenScreenRec-*-windows-x64-setup.exe
+            ${{ steps.pkg.outputs.dist_dir }}\OpenScreenRec-*-windows-x64-portable.zip
+            ${{ steps.pkg.outputs.dist_dir }}\SHA256SUMS.txt
+          if-no-files-found: error

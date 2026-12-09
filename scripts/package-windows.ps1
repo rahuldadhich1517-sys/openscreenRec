@@ -19,16 +19,120 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+if ([string]::IsNullOrWhiteSpace($Version) -or $Version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Invalid -Version '$Version'. Expected strict numeric MAJOR.MINOR.PATCH (e.g. 0.2.0)."
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$OfficialOutputDir = Join-Path ([System.IO.Path]::GetTempPath()) "openscreenrec-dist-$Version"
+$RunStamp = "$((Get-Date).ToString('yyyyMMdd-HHmmss'))-$PID"
+$DefaultOfficialDir = Join-Path ([System.IO.Path]::GetTempPath()) "openscreenrec-dist-$Version-$RunStamp"
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = if ($AllowNonMsvcTestArtifact) {
-        Join-Path ([System.IO.Path]::GetTempPath()) "openscreenrec-test-dist-$Version"
+        Join-Path ([System.IO.Path]::GetTempPath()) "openscreenrec-test-dist-$Version-$RunStamp"
     } else {
-        $OfficialOutputDir
+        $DefaultOfficialDir
     }
-} elseif ($AllowNonMsvcTestArtifact -and ($OutputDir -eq $OfficialOutputDir)) {
-    throw "Refusing to write TEST-ONLY non-MSVC artifacts into official release output directory: $OfficialOutputDir"
+}
+
+function Test-PathIsOrInside {
+    param(
+        [string]$Candidate,
+        [string]$Parent
+    )
+    $cNorm = [System.IO.Path]::GetFullPath($Candidate).TrimEnd('\', '/')
+    $pNorm = [System.IO.Path]::GetFullPath($Parent).TrimEnd('\', '/')
+    $sep = [System.IO.Path]::DirectorySeparatorChar
+    return $cNorm.Equals($pNorm, [System.StringComparison]::OrdinalIgnoreCase) -or
+           $cNorm.StartsWith("$pNorm$sep", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-SafePackagingOutputDir {
+    param(
+        [string]$CandidatePath,
+        [string]$RepositoryRoot
+    )
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) {
+        throw "OutputDir must not be empty."
+    }
+    $resolved = [System.IO.Path]::GetFullPath($CandidatePath).TrimEnd('\', '/')
+    $rawRoot = [System.IO.Path]::GetPathRoot($resolved)
+    $rootPart = if ($rawRoot) { $rawRoot.TrimEnd('\', '/') } else { "" }
+    if ([string]::IsNullOrWhiteSpace($resolved) -or $resolved -eq $rootPart) {
+        throw "Refusing filesystem root as OutputDir: $CandidatePath"
+    }
+
+    # Walk every existing path component from drive/UNC root to reject symlinks and junctions
+    $rel = $resolved.Substring($rawRoot.Length)
+    $cur = $rawRoot
+    $deepestExisting = $rawRoot
+    $parts = $rel -split '[\\/]' | Where-Object { -not [string]::IsNullOrEmpty($_) }
+    foreach ($part in $parts) {
+        $cur = Join-Path $cur $part
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing OutputDir containing symbolic link or junction at '$cur': $resolved"
+            }
+            $deepestExisting = $cur
+        } else {
+            break
+        }
+    }
+
+    # Resolve real target of deepest existing ancestor to block indirect reparse traversal
+    $realDeepest = & python -c "import os, sys; print(os.path.realpath(sys.argv[1]))" $deepestExisting
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($realDeepest)) {
+        throw "Failed to resolve real path for ancestor '$deepestExisting' of OutputDir: $resolved"
+    }
+    $realDeepest = $realDeepest.Trim()
+
+    if ((Test-PathIsOrInside -Candidate $resolved -Parent $RepositoryRoot) -or
+        (Test-PathIsOrInside -Candidate $realDeepest -Parent $RepositoryRoot)) {
+        throw "Refusing OutputDir resolving inside repository root ($RepositoryRoot): $resolved (real ancestor: $realDeepest)"
+    }
+
+    # Reject SystemRoot, Program Files (including descendants)
+    $protectedTrees = @(
+        $env:SystemRoot,
+        ${env:ProgramFiles},
+        ${env:ProgramFiles(x86)}
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    foreach ($pt in $protectedTrees) {
+        if ((Test-PathIsOrInside -Candidate $resolved -Parent $pt) -or
+            (Test-PathIsOrInside -Candidate $realDeepest -Parent $pt)) {
+            throw "Refusing protected system/program directory or descendant as OutputDir: $resolved"
+        }
+    }
+
+    # Reject exact user-profile/AppData roots (descendants like AppData\Local\Temp remain allowed)
+    $protectedExact = @(
+        $env:USERPROFILE,
+        $env:APPDATA,
+        $env:LOCALAPPDATA
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    foreach ($pe in $protectedExact) {
+        $peNorm = [System.IO.Path]::GetFullPath($pe).TrimEnd('\', '/')
+        if ($resolved.Equals($peNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing protected user-profile root directory as OutputDir: $resolved"
+        }
+    }
+
+    if (Test-Path -LiteralPath $resolved) {
+        $item = Get-Item -LiteralPath $resolved -Force
+        if (-not $item.PSIsContainer) {
+            throw "OutputDir exists and is a file, not a directory: $resolved"
+        }
+        $existingEntries = @(Get-ChildItem -LiteralPath $resolved -Force -ErrorAction Stop)
+        if ($existingEntries.Count -gt 0) {
+            throw "Refusing to overwrite non-empty OutputDir ($($existingEntries.Count) existing item(s)): $resolved. Provide a clean or unique directory."
+        }
+    }
+    return $resolved
+}
+
+$OutputDir = Assert-SafePackagingOutputDir -CandidatePath $OutputDir -RepositoryRoot $RepoRoot
+if ($AllowNonMsvcTestArtifact -and $OutputDir.Equals([System.IO.Path]::GetFullPath($DefaultOfficialDir).TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to write TEST-ONLY non-MSVC artifacts into official release output directory: $OutputDir"
 }
 
 $ExpectedAppId = "{9F2CA7D8-7A19-4964-9673-775455A9D847}"
@@ -92,16 +196,24 @@ $IsTestArtifact = $false
 if ([string]::IsNullOrWhiteSpace($ExecutablePath)) {
     Write-Host "[Build] Building official MSVC static-CRT release binary (x86_64-pc-windows-msvc)..."
     $prevRustFlags = $env:RUSTFLAGS
+    $prevEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
     $env:RUSTFLAGS = "-C target-feature=+crt-static"
+    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    Write-Host "[Build] Active RUSTFLAGS=$($env:RUSTFLAGS) (CARGO_ENCODED_RUSTFLAGS cleared)"
     try {
         Push-Location $RepoRoot
-        & cargo build --release --locked --target x86_64-pc-windows-msvc -p openscreenrec
+        & cargo build --release --locked --target x86_64-pc-windows-msvc -p openscreenrec -v
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release --locked --target x86_64-pc-windows-msvc failed (exit $LASTEXITCODE)."
         }
     } finally {
         Pop-Location
         $env:RUSTFLAGS = $prevRustFlags
+        if ($null -ne $prevEncodedRustFlags) {
+            $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedRustFlags
+        } else {
+            Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+        }
     }
     $ExecutablePath = Join-Path $RepoRoot "target\x86_64-pc-windows-msvc\release\openscreenrec.exe"
 } else {
@@ -144,6 +256,7 @@ assert subsystem == 2, f'Expected WINDOWS_GUI (2), got {subsystem}'
 dd_off = opt_off + 112
 import_rva, _ = struct.unpack_from('<II', data, dd_off + 8)
 rsrc_rva, _ = struct.unpack_from('<II', data, dd_off + 16)
+delay_rva, delay_size = struct.unpack_from('<II', data, dd_off + 104)
 assert rsrc_rva != 0, 'Missing .rsrc directory'
 sec_off = opt_off + opt_size
 sections = []
@@ -157,23 +270,43 @@ def rva_to_off(rva):
             return rp + (rva - va)
     raise ValueError(f'Unmapped RVA {hex(rva)}')
 imports = []
-off = rva_to_off(import_rva)
-while True:
-    _, _, _, name_rva, _ = struct.unpack_from('<IIIII', data, off)
-    if name_rva == 0:
-        break
-    noff = rva_to_off(name_rva)
-    end = data.index(b'\x00', noff)
-    imports.append(data[noff:end].decode('ascii', 'replace'))
-    off += 20
-lower = [d.lower() for d in imports]
-bad_ff = [d for d in lower if any(k in d for k in ('avcodec','avformat','avutil','swscale','ffmpeg','ffprobe'))]
+if import_rva != 0:
+    off = rva_to_off(import_rva)
+    while True:
+        _, _, _, name_rva, _ = struct.unpack_from('<IIIII', data, off)
+        if name_rva == 0:
+            break
+        noff = rva_to_off(name_rva)
+        end = data.index(b'\x00', noff)
+        imports.append(data[noff:end].decode('ascii', 'replace'))
+        off += 20
+delay_imports = []
+if delay_rva != 0 and delay_size >= 32:
+    doff = rva_to_off(delay_rva)
+    while True:
+        gr_attrs, name_rva, _, _, _, _, _, _ = struct.unpack_from('<IIIIIIII', data, doff)
+        if name_rva == 0:
+            break
+        if (gr_attrs & 1) != 0:
+            noff = rva_to_off(name_rva)
+            end = data.index(b'\x00', noff)
+            delay_imports.append(data[noff:end].decode('ascii', 'replace'))
+        doff += 32
+all_lower = [d.lower() for d in (imports + delay_imports)]
+bad_ff = [d for d in all_lower if any(k in d for k in ('avcodec','avformat','avutil','swscale','ffmpeg','ffprobe'))]
 assert not bad_ff, f'Forbidden FFmpeg/FFprobe imports: {bad_ff}'
 is_test_artifact = sys.argv[2] == '1'
+crt_imports = [
+    d for d in all_lower
+    if d == 'msvcrt.dll'
+    or d == 'ucrtbase.dll'
+    or d.startswith('vcruntime')
+    or d.startswith('msvcp')
+    or d.startswith('api-ms-win-crt-')
+]
 if not is_test_artifact:
-    bad_crt = [d for d in lower if ('vcruntime' in d or 'msvcp' in d or d == 'msvcrt.dll')]
-    assert not bad_crt, f'Expected static CRT (+crt-static), found dynamic CRT imports: {bad_crt}'
-print('PE_OK x64 GUI imports=' + str(len(imports)) + ' crt=' + ','.join([d for d in lower if 'crt' in d or 'vcruntime' in d] or ['static']))
+    assert not crt_imports, f'Expected static CRT (+crt-static), found dynamic CRT imports: {crt_imports}'
+print('PE_OK x64 GUI imports=' + str(len(imports)) + ' delay_imports=' + str(len(delay_imports)) + ' crt=' + (','.join(crt_imports) if crt_imports else 'static'))
 "@
 $testFlag = if ($IsTestArtifact) { "1" } else { "0" }
 $peResult = & python -c $peCheckPy $ExecutablePath $testFlag
@@ -182,11 +315,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "[OK] PE verified: $peResult"
 
-# 5. Prepare clean external staging directory
+# 5. Prepare clean external staging directory inside validated empty/new OutputDir
 $StagingRoot = Join-Path $OutputDir "staging\OpenScreenRec"
-if (Test-Path $OutputDir) {
-    Remove-Item -Path $OutputDir -Recurse -Force
-}
 New-Item -ItemType Directory -Path (Join-Path $StagingRoot "ui\dist\assets") -Force | Out-Null
 
 Copy-Item -Path $ExecutablePath -Destination (Join-Path $StagingRoot "openscreenrec.exe") -Force

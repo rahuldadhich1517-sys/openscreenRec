@@ -1,6 +1,7 @@
 use crossbeam_channel::{Receiver, Sender};
 use screenrec_core::error::AppResult;
 use screenrec_core::geometry::Point;
+use screenrec_core::state::RecordingState;
 use screenrec_display::DisplayManager;
 use std::sync::{Arc, Mutex};
 
@@ -92,6 +93,7 @@ impl DesktopShell {
             tx,
             is_expanded: false,
             position: initial_pos,
+            recording_state: RecordingState::Idle,
             is_recording: false,
             mic_muted: false,
             sys_muted: false,
@@ -126,11 +128,36 @@ impl DesktopShell {
     pub fn update_status(&self, is_recording: bool, mic_muted: bool, sys_muted: bool, device_fault: bool) {
         if let Ok(mut s) = self.state.lock() {
             s.is_recording = is_recording;
+            s.recording_state = if is_recording {
+                if s.recording_state == RecordingState::Paused {
+                    RecordingState::Paused
+                } else {
+                    RecordingState::Recording
+                }
+            } else {
+                RecordingState::Idle
+            };
             s.mic_muted = mic_muted;
             s.sys_muted = sys_muted;
             s.device_fault = device_fault;
         }
         self.invalidate();
+    }
+
+    pub fn update_recording_state(&self, recording_state: RecordingState) {
+        if let Ok(mut s) = self.state.lock() {
+            s.recording_state = recording_state;
+            s.is_recording = matches!(
+                recording_state,
+                RecordingState::Recording | RecordingState::Paused | RecordingState::Finalizing
+            );
+        }
+        self.invalidate();
+    }
+
+    pub fn status_snapshot(&self) -> (RecordingState, bool, bool) {
+        let s = self.state.lock().unwrap();
+        (s.recording_state, s.mic_muted, s.sys_muted)
     }
 
     pub fn update_webcam_status(&self, enabled: bool, ready: bool, fault: bool) {
@@ -167,6 +194,7 @@ struct ShellState {
     tx: Sender<ShellAction>,
     is_expanded: bool,
     position: Point,
+    recording_state: RecordingState,
     is_recording: bool,
     mic_muted: bool,
     sys_muted: bool,
@@ -386,10 +414,11 @@ unsafe extern "system" fn shell_wnd_proc(
             FrameRect(hdc, &client_rc, border_brush);
             DeleteObject(border_brush as _);
 
-            let (is_expanded, is_recording, _mic_muted, _sys_muted, device_fault, webcam_enabled, webcam_ready, webcam_fault) = {
+            let (is_expanded, recording_state, is_recording, _mic_muted, _sys_muted, device_fault, webcam_enabled, webcam_ready, webcam_fault) = {
                 let s = state.lock().unwrap();
                 (
                     s.is_expanded,
+                    s.recording_state,
                     s.is_recording,
                     s.mic_muted,
                     s.sys_muted,
@@ -403,7 +432,12 @@ unsafe extern "system" fn shell_wnd_proc(
             SetTextColor(hdc, 0x00FFFFFF);
 
             if is_expanded {
-                let rec_text = if is_recording { wide_str("[STOP]") } else { wide_str("[REC]") };
+                let rec_text = match recording_state {
+                    RecordingState::Paused => wide_str("[PAUSE]"),
+                    RecordingState::Finalizing => wide_str("[SAVE]"),
+                    _ if is_recording => wide_str("[STOP]"),
+                    _ => wide_str("[REC]"),
+                };
                 TextOutW(hdc, 10, 14, rec_text.as_ptr(), rec_text.len() as i32 - 1);
 
                 let snap_text = wide_str("[SNAP]");
@@ -432,6 +466,14 @@ unsafe extern "system" fn shell_wnd_proc(
                     SetTextColor(hdc, 0x000080FF); // Orange warning in BGR
                     let fault_text = wide_str("!A");
                     TextOutW(hdc, 6, 80, fault_text.as_ptr(), fault_text.len() as i32 - 1);
+                } else if recording_state == RecordingState::Paused {
+                    SetTextColor(hdc, 0x0000CCFF); // Amber/yellow in BGR
+                    let pause_mark = wide_str("||");
+                    TextOutW(hdc, 8, 80, pause_mark.as_ptr(), pause_mark.len() as i32 - 1);
+                } else if recording_state == RecordingState::Finalizing {
+                    SetTextColor(hdc, 0x00EECC22); // Cyan in BGR
+                    let fin_mark = wide_str("..");
+                    TextOutW(hdc, 8, 80, fin_mark.as_ptr(), fin_mark.len() as i32 - 1);
                 } else if is_recording {
                     SetTextColor(hdc, 0x000000FF); // Red
                     let rec_dot = wide_str("●");
@@ -464,9 +506,10 @@ unsafe extern "system" fn shell_wnd_proc(
                 GetCursorPos(&mut pt);
                 SetForegroundWindow(hwnd);
 
-                let (is_recording, mic_muted, sys_muted, webcam_enabled, webcam_ready, webcam_fault) = {
+                let (recording_state, is_recording, mic_muted, sys_muted, webcam_enabled, webcam_ready, webcam_fault) = {
                     let s = state.lock().unwrap();
                     (
+                        s.recording_state,
                         s.is_recording,
                         s.mic_muted,
                         s.sys_muted,
@@ -477,8 +520,16 @@ unsafe extern "system" fn shell_wnd_proc(
                 };
 
                 let hmenu = CreatePopupMenu();
-                let m_rec = wide_str("Start / Stop Recording (Alt+S)");
-                let m_pause = wide_str("Pause / Resume (Alt+Q)");
+                let m_rec = if is_recording {
+                    wide_str("Stop Recording (Alt+S)")
+                } else {
+                    wide_str("Start Recording (Alt+S)")
+                };
+                let m_pause = match recording_state {
+                    RecordingState::Paused => wide_str("Resume Recording (Alt+Q)"),
+                    RecordingState::Recording => wide_str("Pause Recording (Alt+Q)"),
+                    _ => wide_str("Pause / Resume (Alt+Q)"),
+                };
                 let m_mic = if mic_muted {
                     wide_str("Unmute Microphone")
                 } else {
