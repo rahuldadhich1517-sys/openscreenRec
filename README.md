@@ -2,7 +2,9 @@
 
 A lightweight, native Windows screen recorder built with Rust, Direct3D 11, Media Foundation, and a local React/TypeScript interface. OpenScreenRec captures full-screen, region, and monitor video with hardware-accelerated H.264/AAC encoding, system audio + microphone mixing, Picture-in-Picture (PiP) webcam compositing, screenshots, and lossless MP4 trimming—all stored 100% locally on your machine.
 
-![OpenScreenRec Floating Toolbar](docs/images/openscreenrec-preview.png)
+<p align="center">
+  <img src="docs/images/openscreenrec-preview.png" alt="OpenScreenRec Floating Toolbar" />
+</p>
 
 ---
 
